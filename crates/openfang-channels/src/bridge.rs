@@ -7,7 +7,7 @@ use crate::formatter;
 use crate::router::{AgentRouter, BindingContext};
 use crate::types::{
     default_phase_emoji, AgentPhase, ChannelAdapter, ChannelContent, ChannelMessage, ChannelUser,
-    LifecycleReaction,
+    HomeTabSnapshot, LifecycleReaction,
 };
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -21,6 +21,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
+
+/// Sentinel `ChannelContent::Command` name adapters use to request a "home"
+/// surface refresh (see `ChannelAdapter::publish_home_view`). Not a real
+/// user-issued command — never appears in `CHANNEL_COMMAND_SPECS` and is
+/// intercepted by `dispatch_message` before normal command routing.
+pub const HOME_VIEW_REQUEST_COMMAND: &str = "__home_view__";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatCommandSpec {
@@ -323,6 +329,13 @@ pub trait ChannelBridgeHandle: Send + Sync {
     /// Show global budget status (limits, spend, % used).
     async fn budget_text(&self) -> String {
         "Budget information not available.".to_string()
+    }
+
+    /// Snapshot of system stats for "home"/dashboard-style channel surfaces
+    /// (e.g. Slack's App Home tab). Default returns an empty snapshot so
+    /// test doubles don't need to implement it.
+    async fn home_tab_stats(&self) -> HomeTabSnapshot {
+        HomeTabSnapshot::default()
     }
 
     /// Show OFP peer network status.
@@ -759,6 +772,23 @@ async fn dispatch_message(
     adapter_arc: &Arc<dyn ChannelAdapter>,
     rate_limiter: &ChannelRateLimiter,
 ) {
+    // Internal sentinel emitted by adapters that support a "home" surface
+    // (currently only Slack's App Home tab) when a user opens it. This
+    // isn't a real chat message — short-circuit before any LLM/agent
+    // routing, DM/group policy, or rate limiting applies.
+    if let ChannelContent::Command { name, .. } = &message.content {
+        if name == HOME_VIEW_REQUEST_COMMAND {
+            let stats = handle.home_tab_stats().await;
+            if let Err(e) = adapter
+                .publish_home_view(&message.sender.platform_id, &stats)
+                .await
+            {
+                warn!("Failed to publish home view for {}: {e}", channel_type_str(&message.channel));
+            }
+            return;
+        }
+    }
+
     let ct_str = channel_type_str(&message.channel);
 
     // Fetch per-channel overrides (if configured)

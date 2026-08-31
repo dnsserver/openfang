@@ -2022,6 +2022,20 @@ pub struct SlackConfig {
     pub app_token_env: String,
     /// Env var name holding the bot token (xoxb-) for REST API.
     pub bot_token_env: String,
+    /// Env var name holding the refresh token (xoxe-1-...), when the Slack
+    /// app has "token rotation" enabled and the bot token expires (typically
+    /// every 12h). Optional — omit if your app uses a standard, non-expiring
+    /// bot token. When set, the adapter auto-refreshes via `oauth.v2.access`
+    /// on `token_expired` and rotates both tokens in place (Slack rotates the
+    /// refresh token on every use, like Matrix's MSC2918 flow).
+    pub refresh_token_env: Option<String>,
+    /// Env var name holding the Slack app's client ID. Required alongside
+    /// `refresh_token_env` and `client_secret_env` to perform token refresh.
+    pub client_id_env: Option<String>,
+    /// Env var name holding the Slack app's client secret. Required
+    /// alongside `refresh_token_env` and `client_id_env` to perform token
+    /// refresh.
+    pub client_secret_env: Option<String>,
     /// Channel IDs allowed to interact (empty = allow all).
     #[serde(default, deserialize_with = "deserialize_string_or_int_vec")]
     pub allowed_channels: Vec<String>,
@@ -2046,6 +2060,9 @@ impl Default for SlackConfig {
         Self {
             app_token_env: "SLACK_APP_TOKEN".to_string(),
             bot_token_env: "SLACK_BOT_TOKEN".to_string(),
+            refresh_token_env: None,
+            client_id_env: None,
+            client_secret_env: None,
             allowed_channels: vec![],
             default_agent: None,
             overrides: ChannelOverrides::default(),

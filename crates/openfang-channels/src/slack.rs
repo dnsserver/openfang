@@ -5,8 +5,10 @@
 
 use crate::types::{
     split_message, ChannelAdapter, ChannelContent, ChannelMessage, ChannelType, ChannelUser,
+    HomeTabSnapshot,
 };
 use async_trait::async_trait;
+use chrono::Utc;
 use dashmap::DashMap;
 use futures::{SinkExt, Stream, StreamExt};
 use std::collections::HashMap;
@@ -54,11 +56,22 @@ fn is_duplicate_envelope(cache: &DashMap<String, Instant>, envelope_id: &str) ->
     false
 }
 
+/// Shared bot access token + refresh token pair. Zeroized on drop and
+/// rotated in place when Slack's token-rotation refresh succeeds.
+type TokenPair = Arc<RwLock<(Zeroizing<String>, Option<Zeroizing<String>>)>>;
+
 /// Slack Socket Mode adapter.
 pub struct SlackAdapter {
     /// SECURITY: Tokens are zeroized on drop to prevent memory disclosure.
     app_token: Zeroizing<String>,
-    bot_token: Zeroizing<String>,
+    /// Bot access token + optional refresh token. The app-level token above
+    /// is not part of Slack's token-rotation feature and never expires, so
+    /// only the bot token pair needs to rotate.
+    bot_tokens: TokenPair,
+    /// Slack app client ID, required (with `client_secret`) to call
+    /// `oauth.v2.access` for token refresh. `None` disables auto-refresh.
+    client_id: Option<String>,
+    client_secret: Option<Zeroizing<String>>,
     client: reqwest::Client,
     allowed_channels: Vec<String>,
     shutdown_tx: Arc<watch::Sender<bool>>,
@@ -87,10 +100,48 @@ impl SlackAdapter {
         thread_ttl_hours: u64,
         unfurl_links: bool,
     ) -> Self {
+        Self::with_refresh_token(
+            app_token,
+            bot_token,
+            None,
+            None,
+            None,
+            allowed_channels,
+            auto_thread_reply,
+            thread_ttl_hours,
+            unfurl_links,
+        )
+    }
+
+    /// Create a new Slack adapter with optional token-rotation support.
+    ///
+    /// When `refresh_token`, `client_id`, and `client_secret` are all
+    /// `Some`, the adapter automatically calls `oauth.v2.access` with
+    /// `grant_type=refresh_token` on a `token_expired` response and retries
+    /// the failed call once. Slack rotates the refresh token on every use,
+    /// so the new value replaces the old one in memory (not persisted back
+    /// to config — same tradeoff as the Matrix MSC2918 refresh flow).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_refresh_token(
+        app_token: String,
+        bot_token: String,
+        refresh_token: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        allowed_channels: Vec<String>,
+        auto_thread_reply: bool,
+        thread_ttl_hours: u64,
+        unfurl_links: bool,
+    ) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             app_token: Zeroizing::new(app_token),
-            bot_token: Zeroizing::new(bot_token),
+            bot_tokens: Arc::new(RwLock::new((
+                Zeroizing::new(bot_token),
+                refresh_token.map(Zeroizing::new),
+            ))),
+            client_id,
+            client_secret: client_secret.map(Zeroizing::new),
             client: reqwest::Client::new(),
             allowed_channels,
             shutdown_tx: Arc::new(shutdown_tx),
@@ -104,27 +155,91 @@ impl SlackAdapter {
         }
     }
 
-    /// Validate the bot token by calling auth.test.
-    async fn validate_bot_token(&self) -> Result<String, Box<dyn std::error::Error>> {
-        let resp: serde_json::Value = self
-            .client
-            .post(format!("{SLACK_API_BASE}/auth.test"))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.bot_token.as_str()),
-            )
-            .send()
-            .await?
-            .json()
-            .await?;
+    /// Read the current bot access token (cloned).
+    async fn current_bot_token(&self) -> String {
+        self.bot_tokens.read().await.0.as_str().to_string()
+    }
 
-        if resp["ok"].as_bool() != Some(true) {
-            let err = resp["error"].as_str().unwrap_or("unknown error");
-            return Err(format!("Slack auth.test failed: {err}").into());
+    /// Call `oauth.v2.access` with `grant_type=refresh_token` and rotate the
+    /// stored bot token pair. Returns an error if refresh isn't configured
+    /// (no refresh token, client ID, or client secret) or the call fails.
+    async fn try_refresh_bot_token(&self) -> Result<(), String> {
+        let (client_id, client_secret) = match (&self.client_id, &self.client_secret) {
+            (Some(id), Some(secret)) => (id.as_str(), secret.as_str()),
+            _ => return Err("Slack token refresh not configured (missing client_id/client_secret)".to_string()),
+        };
+        let refresh_token = {
+            let guard = self.bot_tokens.read().await;
+            match guard.1.as_ref() {
+                Some(rt) => rt.as_str().to_string(),
+                None => return Err("no refresh token configured".to_string()),
+            }
+        };
+
+        let resp = self
+            .client
+            .post(format!("{SLACK_API_BASE}/oauth.v2.access"))
+            .form(&[
+                ("client_id", client_id),
+                ("client_secret", client_secret),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("refresh request failed: {e}"))?;
+
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("refresh response parse error: {e}"))?;
+
+        if body["ok"].as_bool() != Some(true) {
+            let err = body["error"].as_str().unwrap_or("unknown error");
+            return Err(format!("oauth.v2.access refresh failed: {err}"));
         }
 
-        let user_id = resp["user_id"].as_str().unwrap_or("unknown").to_string();
-        Ok(user_id)
+        let new_access = body["access_token"]
+            .as_str()
+            .ok_or_else(|| "refresh response missing access_token".to_string())?;
+        let new_refresh = body["refresh_token"].as_str().map(String::from);
+
+        let mut guard = self.bot_tokens.write().await;
+        guard.0 = Zeroizing::new(new_access.to_string());
+        if let Some(rt) = new_refresh {
+            guard.1 = Some(Zeroizing::new(rt));
+        }
+        info!("Slack bot token refreshed via token rotation");
+        Ok(())
+    }
+
+    /// Validate the bot token by calling auth.test.
+    async fn validate_bot_token(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let mut token = self.current_bot_token().await;
+
+        for attempt in 0..2 {
+            let resp: serde_json::Value = self
+                .client
+                .post(format!("{SLACK_API_BASE}/auth.test"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await?
+                .json()
+                .await?;
+
+            if resp["ok"].as_bool() == Some(true) {
+                let user_id = resp["user_id"].as_str().unwrap_or("unknown").to_string();
+                return Ok(user_id);
+            }
+
+            let err = resp["error"].as_str().unwrap_or("unknown error");
+            if attempt == 0 && err == "token_expired" && self.try_refresh_bot_token().await.is_ok() {
+                token = self.current_bot_token().await;
+                continue;
+            }
+            return Err(format!("Slack auth.test failed: {err}").into());
+        }
+        unreachable!()
     }
 
     /// Send a message to a Slack channel via chat.postMessage.
@@ -147,22 +262,29 @@ impl SlackAdapter {
                 body["thread_ts"] = serde_json::json!(ts);
             }
 
-            let resp: serde_json::Value = self
-                .client
-                .post(format!("{SLACK_API_BASE}/chat.postMessage"))
-                .header(
-                    "Authorization",
-                    format!("Bearer {}", self.bot_token.as_str()),
-                )
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await?;
+            let mut token = self.current_bot_token().await;
+            for attempt in 0..2 {
+                let resp: serde_json::Value = self
+                    .client
+                    .post(format!("{SLACK_API_BASE}/chat.postMessage"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .json(&body)
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
 
-            if resp["ok"].as_bool() != Some(true) {
+                if resp["ok"].as_bool() == Some(true) {
+                    break;
+                }
+
                 let err = resp["error"].as_str().unwrap_or("unknown");
+                if attempt == 0 && err == "token_expired" && self.try_refresh_bot_token().await.is_ok() {
+                    token = self.current_bot_token().await;
+                    continue;
+                }
                 warn!("Slack chat.postMessage failed: {err}");
+                break;
             }
         }
         Ok(())
@@ -335,6 +457,51 @@ impl ChannelAdapter for SlackAdapter {
 
                             // Extract the event
                             let event = &payload["payload"]["event"];
+
+                            // Slack fires this whenever a user opens (or
+                            // returns to) the app's Home tab. Until an app
+                            // calls views.publish at least once for a given
+                            // user, Slack shows a static "This is still a
+                            // work in progress" placeholder — so we publish
+                            // fresh content on every open.
+                            //
+                            // The actual publish needs kernel-derived stats
+                            // (agent count, usage, etc.), which this raw
+                            // Socket Mode loop has no access to — so it's
+                            // forwarded as a sentinel `ChannelMessage` that
+                            // `dispatch_message` intercepts before normal
+                            // routing, where `ChannelBridgeHandle` is
+                            // available.
+                            if event["type"].as_str() == Some("app_home_opened")
+                                && event["tab"].as_str() == Some("home")
+                            {
+                                if let Some(user_id) = event["user"].as_str() {
+                                    let msg = ChannelMessage {
+                                        channel: ChannelType::Slack,
+                                        platform_message_id: format!("home-{user_id}"),
+                                        sender: ChannelUser {
+                                            platform_id: user_id.to_string(),
+                                            display_name: user_id.to_string(),
+                                            openfang_user: None,
+                                        },
+                                        content: ChannelContent::Command {
+                                            name: crate::bridge::HOME_VIEW_REQUEST_COMMAND
+                                                .to_string(),
+                                            args: vec![],
+                                        },
+                                        target_agent: None,
+                                        timestamp: Utc::now(),
+                                        is_group: false,
+                                        thread_id: None,
+                                        metadata: HashMap::new(),
+                                    };
+                                    if tx.send(msg).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
+
                             if let Some(msg) = parse_slack_event(
                                 event,
                                 &bot_user_id,
@@ -424,6 +591,17 @@ impl ChannelAdapter for SlackAdapter {
         let _ = self.shutdown_tx.send(true);
         Ok(())
     }
+
+    async fn publish_home_view(
+        &self,
+        user_platform_id: &str,
+        stats: &HomeTabSnapshot,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let token = self.current_bot_token().await;
+        publish_home_tab(&self.client, &token, user_platform_id, stats)
+            .await
+            .map_err(|e| e.into())
+    }
 }
 
 /// Helper to get Socket Mode WebSocket URL.
@@ -449,6 +627,121 @@ async fn get_socket_mode_url(
         .as_str()
         .map(String::from)
         .ok_or_else(|| "Missing 'url' in connections.open response".into())
+}
+
+/// Format a second count as "Xh Ym" (or "Ym" under an hour).
+fn format_uptime(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Build the Block Kit blocks for the App Home "Home" tab from a live
+/// `HomeTabSnapshot`.
+///
+/// Slack slash-command syntax (`/agent`, `/help`, ...) only works for
+/// commands an app has registered with Slack itself — openfang's own chat
+/// commands are plain text starting with `/`, which Slack's client
+/// intercepts and rejects before it ever reaches the bot. So this shows
+/// live system stats instead of a command list that wouldn't actually work
+/// when clicked/typed.
+fn build_home_tab_blocks(stats: &HomeTabSnapshot) -> Vec<serde_json::Value> {
+    let health = if stats.healthy { "🟢 Healthy" } else { "🔴 Degraded" };
+    let channels_text = if stats.active_channels.is_empty() {
+        "_none connected_".to_string()
+    } else {
+        stats
+            .active_channels
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let providers_text = if stats.providers.is_empty() {
+        "_none configured_".to_string()
+    } else {
+        stats
+            .providers
+            .iter()
+            .map(|(id, name)| format!("• {name} (`{id}`)"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    vec![
+        serde_json::json!({
+            "type": "header",
+            "text": { "type": "plain_text", "text": "🦊 OpenFang", "emoji": true }
+        }),
+        serde_json::json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": "Send me a *direct message* to chat with your agent." }
+        }),
+        serde_json::json!({ "type": "divider" }),
+        serde_json::json!({
+            "type": "section",
+            "fields": [
+                { "type": "mrkdwn", "text": format!("*Agents*\n{} running / {} total", stats.agents_running, stats.agents_total) },
+                { "type": "mrkdwn", "text": format!("*Uptime*\n{}", format_uptime(stats.uptime_seconds)) },
+                { "type": "mrkdwn", "text": format!("*Tokens used*\n{}", stats.total_tokens) },
+                { "type": "mrkdwn", "text": format!("*Total cost*\n${:.4}", stats.total_cost_usd) },
+                { "type": "mrkdwn", "text": format!("*Tool calls*\n{}", stats.total_tool_calls) },
+                { "type": "mrkdwn", "text": format!("*Skills installed*\n{}", stats.skills_count) },
+                { "type": "mrkdwn", "text": format!("*MCP hands*\n{} active / {} available", stats.hands_active, stats.hands_total) },
+                { "type": "mrkdwn", "text": format!("*System health*\n{health}") },
+            ]
+        }),
+        serde_json::json!({ "type": "divider" }),
+        serde_json::json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": format!("*Active channels*\n{channels_text}") }
+        }),
+        serde_json::json!({ "type": "divider" }),
+        serde_json::json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": format!("*Configured providers*\n{providers_text}") }
+        }),
+    ]
+}
+
+/// Publish the App Home "Home" tab for `user_id` via `views.publish`.
+///
+/// Slack shows a static "This is still a work in progress" placeholder in
+/// the Home tab until an app publishes a view for it, so this is called
+/// every time a user opens the tab.
+async fn publish_home_tab(
+    client: &reqwest::Client,
+    bot_token: &str,
+    user_id: &str,
+    stats: &HomeTabSnapshot,
+) -> Result<(), String> {
+    let blocks = build_home_tab_blocks(stats);
+
+    let resp = client
+        .post(format!("{SLACK_API_BASE}/views.publish"))
+        .header("Authorization", format!("Bearer {bot_token}"))
+        .json(&serde_json::json!({
+            "user_id": user_id,
+            "view": { "type": "home", "blocks": blocks }
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("views.publish request failed: {e}"))?;
+
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("views.publish response parse error: {e}"))?;
+
+    if body["ok"].as_bool() != Some(true) {
+        let err = body["error"].as_str().unwrap_or("unknown error");
+        return Err(format!("views.publish failed: {err}"));
+    }
+    Ok(())
 }
 
 /// Parse a Slack event into a `ChannelMessage`.
@@ -583,6 +876,20 @@ async fn parse_slack_event(
         }
     }
 
+    // Slack tags `message` events with `channel_type`: "im" for 1:1 DMs,
+    // "mpim"/"group"/"channel" otherwise. `app_mention` events omit it, but
+    // those only ever fire in channels (you can't @-mention a bot in a DM),
+    // so treat a missing value as non-DM. Fall back to the channel ID prefix
+    // ("D..." = DM) for the rare event that omits both.
+    //
+    // Getting this wrong routes DMs through `group_policy` (which defaults
+    // to mention-only) instead of `dm_policy`, silently dropping every DM
+    // that doesn't @-mention the bot.
+    let is_group = match event["channel_type"].as_str() {
+        Some(ct) => ct != "im",
+        None => !channel.starts_with('D'),
+    };
+
     Some(ChannelMessage {
         channel: ChannelType::Slack,
         platform_message_id: ts.to_string(),
@@ -594,7 +901,7 @@ async fn parse_slack_event(
         content,
         target_agent: None,
         timestamp,
-        is_group: true,
+        is_group,
         thread_id,
         metadata,
     })
@@ -621,6 +928,61 @@ mod tests {
         assert_eq!(msg.channel, ChannelType::Slack);
         assert_eq!(msg.sender.platform_id, "C789");
         assert!(matches!(msg.content, ChannelContent::Text(ref t) if t == "Hello agent!"));
+        assert!(msg.is_group, "channel message with no channel_type should default to group");
+    }
+
+    #[tokio::test]
+    async fn test_parse_slack_event_dm_via_channel_type() {
+        let bot_id = Arc::new(RwLock::new(Some("B123".to_string())));
+        let event = serde_json::json!({
+            "type": "message",
+            "user": "U456",
+            "channel": "D789",
+            "channel_type": "im",
+            "text": "hey there",
+            "ts": "1700000000.000100"
+        });
+
+        let msg = parse_slack_event(&event, &bot_id, &[], &Arc::new(DashMap::new()), true)
+            .await
+            .unwrap();
+        assert!(!msg.is_group, "channel_type=im must not be routed as a group message");
+    }
+
+    #[tokio::test]
+    async fn test_parse_slack_event_dm_via_channel_id_fallback() {
+        // Some DM-shaped events omit channel_type; fall back to the "D" ID prefix.
+        let bot_id = Arc::new(RwLock::new(Some("B123".to_string())));
+        let event = serde_json::json!({
+            "type": "message",
+            "user": "U456",
+            "channel": "D789",
+            "text": "hey there",
+            "ts": "1700000000.000100"
+        });
+
+        let msg = parse_slack_event(&event, &bot_id, &[], &Arc::new(DashMap::new()), true)
+            .await
+            .unwrap();
+        assert!(!msg.is_group, "channel ID starting with D must not be routed as a group message");
+    }
+
+    #[tokio::test]
+    async fn test_parse_slack_event_mpim_is_group() {
+        let bot_id = Arc::new(RwLock::new(Some("B123".to_string())));
+        let event = serde_json::json!({
+            "type": "message",
+            "user": "U456",
+            "channel": "G789",
+            "channel_type": "mpim",
+            "text": "hey team",
+            "ts": "1700000000.000100"
+        });
+
+        let msg = parse_slack_event(&event, &bot_id, &[], &Arc::new(DashMap::new()), true)
+            .await
+            .unwrap();
+        assert!(msg.is_group, "mpim must still be routed as a group message");
     }
 
     #[tokio::test]
@@ -763,6 +1125,133 @@ mod tests {
         );
         assert_eq!(adapter.name(), "slack");
         assert_eq!(adapter.channel_type(), ChannelType::Slack);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_without_client_credentials_errors() {
+        // `new()` never sets refresh_token/client_id/client_secret, so a
+        // refresh attempt must fail fast instead of hitting the network.
+        let adapter = SlackAdapter::new(
+            "xapp-test".to_string(),
+            "xoxb-test".to_string(),
+            vec![],
+            true,
+            24,
+            true,
+        );
+        let err = adapter.try_refresh_bot_token().await.unwrap_err();
+        assert!(err.contains("not configured"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_refresh_without_refresh_token_errors() {
+        // client_id/client_secret alone aren't enough without a refresh token.
+        let adapter = SlackAdapter::with_refresh_token(
+            "xapp-test".to_string(),
+            "xoxb-test".to_string(),
+            None,
+            Some("client-id".to_string()),
+            Some("client-secret".to_string()),
+            vec![],
+            true,
+            24,
+            true,
+        );
+        let err = adapter.try_refresh_bot_token().await.unwrap_err();
+        assert_eq!(err, "no refresh token configured");
+    }
+
+    #[tokio::test]
+    async fn test_current_bot_token_reflects_constructor_value() {
+        let adapter = SlackAdapter::with_refresh_token(
+            "xapp-test".to_string(),
+            "xoxb-initial".to_string(),
+            Some("xoxe-1-refresh".to_string()),
+            Some("client-id".to_string()),
+            Some("client-secret".to_string()),
+            vec![],
+            true,
+            24,
+            true,
+        );
+        assert_eq!(adapter.current_bot_token().await, "xoxb-initial");
+    }
+
+    fn sample_home_tab_stats() -> HomeTabSnapshot {
+        HomeTabSnapshot {
+            agents_total: 3,
+            agents_running: 2,
+            uptime_seconds: 3725, // 1h 2m
+            active_channels: vec!["slack".to_string(), "discord".to_string()],
+            total_tokens: 123_456,
+            total_cost_usd: 4.5678,
+            total_tool_calls: 42,
+            skills_count: 7,
+            hands_total: 5,
+            hands_active: 2,
+            providers: vec![("anthropic".to_string(), "Anthropic".to_string())],
+            healthy: true,
+        }
+    }
+
+    #[test]
+    fn test_home_tab_blocks_within_slack_limits() {
+        let blocks = build_home_tab_blocks(&sample_home_tab_stats());
+        // Slack caps a view at 100 blocks, 10 fields per section, and 2000
+        // chars per field text (3000 for a plain section "text").
+        assert!(blocks.len() <= 100, "{} blocks exceeds Slack's limit", blocks.len());
+        for block in &blocks {
+            if let Some(text) = block["text"]["text"].as_str() {
+                assert!(text.len() <= 3000, "block text exceeds 3000 chars: {text}");
+            }
+            if let Some(fields) = block["fields"].as_array() {
+                assert!(fields.len() <= 10, "section has {} fields, Slack caps at 10", fields.len());
+                for f in fields {
+                    let text = f["text"].as_str().unwrap_or("");
+                    assert!(text.len() <= 2000, "field text exceeds 2000 chars: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_home_tab_blocks_show_live_stats_not_commands() {
+        // Slack intercepts unregistered `/word` input client-side before it
+        // ever reaches the bot, so a command list here would be misleading.
+        // The tab must show real stats instead.
+        let stats = sample_home_tab_stats();
+        let blocks = build_home_tab_blocks(&stats);
+        let rendered = serde_json::to_string(&blocks).unwrap();
+
+        assert!(rendered.contains("2 running / 3 total"), "missing agent counts");
+        assert!(rendered.contains("1h 2m"), "missing formatted uptime");
+        assert!(rendered.contains("123456"), "missing token count");
+        assert!(rendered.contains("4.5678"), "missing cost");
+        assert!(rendered.contains("42"), "missing tool call count");
+        assert!(rendered.contains("Anthropic"), "missing provider list");
+        assert!(rendered.contains("slack") && rendered.contains("discord"), "missing active channels");
+        for spec in crate::bridge::channel_command_specs() {
+            assert!(
+                !rendered.contains(&format!("`/{}`", spec.name)),
+                "Home tab should not list /{} as a runnable command",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_home_tab_starts_with_header() {
+        let blocks = build_home_tab_blocks(&sample_home_tab_stats());
+        assert_eq!(blocks[0]["type"], "header");
+    }
+
+    #[test]
+    fn test_home_tab_empty_channels_and_providers_render_placeholder() {
+        let stats = HomeTabSnapshot::default();
+        let blocks = build_home_tab_blocks(&stats);
+        let rendered = serde_json::to_string(&blocks).unwrap();
+        assert!(rendered.contains("none connected"));
+        assert!(rendered.contains("none configured"));
     }
 
     #[test]

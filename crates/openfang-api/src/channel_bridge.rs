@@ -970,6 +970,80 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
         )
     }
 
+    async fn home_tab_stats(&self) -> openfang_channels::types::HomeTabSnapshot {
+        use openfang_types::agent::AgentState;
+
+        let agents = self.kernel.registry.list();
+        let agents_total = agents.len();
+        let agents_running = agents
+            .iter()
+            .filter(|a| a.state == AgentState::Running)
+            .count();
+
+        let active_channels: Vec<String> = self
+            .kernel
+            .channel_adapters
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+
+        let usage = self.kernel.memory.usage().query_summary(None).ok();
+        let (total_tokens, total_cost_usd, total_tool_calls) = usage
+            .map(|u| (u.total_input_tokens + u.total_output_tokens, u.total_cost_usd, u.total_tool_calls))
+            .unwrap_or((0, 0.0, 0));
+
+        let skills_count = self
+            .kernel
+            .skill_registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list()
+            .len();
+
+        let hands_total = self.kernel.hand_registry.list_definitions().len();
+        let hands_active = self.kernel.hand_registry.list_instances().len();
+
+        let providers = {
+            let catalog = self
+                .kernel
+                .model_catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            // Same filter as the dashboard Overview page's "configured"
+            // provider list — the full catalog includes every provider
+            // openfang knows how to talk to, most of which aren't set up.
+            catalog
+                .list_providers()
+                .into_iter()
+                .filter(|p| {
+                    matches!(
+                        p.auth_status,
+                        openfang_types::model_catalog::AuthStatus::Configured
+                    )
+                })
+                .map(|p| (p.id.clone(), p.display_name.clone()))
+                .collect()
+        };
+
+        openfang_channels::types::HomeTabSnapshot {
+            agents_total,
+            agents_running,
+            uptime_seconds: self.started_at.elapsed().as_secs(),
+            active_channels,
+            total_tokens,
+            total_cost_usd,
+            total_tool_calls,
+            skills_count,
+            hands_total,
+            hands_active,
+            providers,
+            // The kernel event loop only reaches this call while it's alive
+            // and responsive — no separate DB probe needed here (unlike
+            // GET /api/health, which checks from outside that loop).
+            healthy: true,
+        }
+    }
+
     async fn peers_text(&self) -> String {
         if !self.kernel.config.network_enabled {
             return "OFP peer network is disabled. Set network_enabled = true in config.toml."
@@ -1196,9 +1270,27 @@ pub async fn start_channel_bridge_with_config(
     if let Some(ref sl_config) = config.slack {
         if let Some(app_token) = read_token(&sl_config.app_token_env, "Slack (app)") {
             if let Some(bot_token) = read_token(&sl_config.bot_token_env, "Slack (bot)") {
-                let adapter = Arc::new(SlackAdapter::new(
+                // Token-rotation support: optional env vars, when all present
+                // the adapter auto-recovers from `token_expired` errors by
+                // calling oauth.v2.access (Slack rotates bot tokens ~12h).
+                let refresh_token = sl_config
+                    .refresh_token_env
+                    .as_deref()
+                    .and_then(|env| read_token(env, "Slack (refresh)"));
+                let client_id = sl_config
+                    .client_id_env
+                    .as_deref()
+                    .and_then(|env| read_token(env, "Slack (client id)"));
+                let client_secret = sl_config
+                    .client_secret_env
+                    .as_deref()
+                    .and_then(|env| read_token(env, "Slack (client secret)"));
+                let adapter = Arc::new(SlackAdapter::with_refresh_token(
                     app_token,
                     bot_token,
+                    refresh_token,
+                    client_id,
+                    client_secret,
                     sl_config.allowed_channels.clone(),
                     sl_config.auto_thread_reply,
                     sl_config.thread_ttl_hours,

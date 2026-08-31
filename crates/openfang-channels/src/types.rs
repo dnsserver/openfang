@@ -284,6 +284,28 @@ pub struct ChannelStatus {
 // Re-export policy/format types from openfang-types for convenience.
 pub use openfang_types::config::{DmPolicy, GroupPolicy, OutputFormat};
 
+/// System stats snapshot for channel "home"/dashboard-style surfaces (e.g.
+/// Slack's App Home tab). Populated by `ChannelBridgeHandle::home_tab_stats`
+/// and rendered by whichever adapter supports `publish_home_view`.
+#[derive(Debug, Clone, Default)]
+pub struct HomeTabSnapshot {
+    pub agents_total: usize,
+    pub agents_running: usize,
+    pub uptime_seconds: u64,
+    pub active_channels: Vec<String>,
+    pub total_tokens: u64,
+    pub total_cost_usd: f64,
+    pub total_tool_calls: u64,
+    pub skills_count: usize,
+    pub hands_total: usize,
+    pub hands_active: usize,
+    /// `(provider_id, display_name)` for every *configured* provider, e.g.
+    /// `("anthropic", "Anthropic")`. Excludes providers openfang knows about
+    /// but that have no credentials set.
+    pub providers: Vec<(String, String)>,
+    pub healthy: bool,
+}
+
 /// Trait that every channel adapter must implement.
 ///
 /// A channel adapter bridges a messaging platform to the OpenFang kernel by converting
@@ -319,6 +341,17 @@ pub trait ChannelAdapter: Send + Sync {
         _user: &ChannelUser,
         _message_id: &str,
         _reaction: &LifecycleReaction,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(())
+    }
+
+    /// Publish/refresh a "home" surface for a user (optional — default
+    /// no-op). Slack is the only adapter that currently implements this,
+    /// rendering its App Home tab from a `HomeTabSnapshot`.
+    async fn publish_home_view(
+        &self,
+        _user_platform_id: &str,
+        _stats: &HomeTabSnapshot,
     ) -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     }
