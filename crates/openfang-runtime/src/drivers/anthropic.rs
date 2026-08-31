@@ -14,6 +14,25 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
+/// Returns true if a model rejects the `temperature` parameter.
+///
+/// The Claude 5 family (Opus 5, Sonnet 5, Fable 5) deprecated `temperature`
+/// in favor of fixed default sampling. Sending it causes a 400 error
+/// ("`temperature` is deprecated for this model"). We proactively omit it
+/// for these models to avoid wasting a retry.
+///
+/// Note: `claude-haiku-4-5-*` still accepts `temperature` — it belongs to
+/// the 4.5 generation, not 5, so it must not match here.
+fn rejects_temperature(model: &str) -> bool {
+    let m = model.to_lowercase();
+    m.starts_with("claude-opus-5")
+        || m.starts_with("claude-sonnet-5")
+        || m.starts_with("claude-fable-5")
+        || m.starts_with("opus-5")
+        || m.starts_with("sonnet-5")
+        || m.starts_with("fable-5")
+}
+
 /// Anthropic Claude API driver.
 pub struct AnthropicDriver {
     api_key: Zeroizing<String>,
@@ -230,13 +249,17 @@ impl LlmDriver for AnthropicDriver {
             })
             .collect();
 
-        let api_request = ApiRequest {
+        let mut api_request = ApiRequest {
             model: request.model.clone(),
             max_tokens: request.max_tokens,
             system,
             messages: api_messages,
             tools: api_tools,
-            temperature: Some(request.temperature),
+            temperature: if rejects_temperature(&request.model) {
+                None
+            } else {
+                Some(request.temperature)
+            },
             stream: false,
         };
 
@@ -279,6 +302,21 @@ impl LlmDriver for AnthropicDriver {
 
             if !resp.status().is_success() {
                 let body = resp.text().await.unwrap_or_default();
+
+                // Model rejects `temperature` in a way our prefix check
+                // missed (e.g. a new model generation) — strip and retry
+                // once instead of failing the whole request.
+                if status == 400
+                    && body.contains("temperature")
+                    && body.contains("deprecated")
+                    && api_request.temperature.is_some()
+                    && attempt < max_retries
+                {
+                    warn!(model = %api_request.model, "Stripping temperature for this model");
+                    api_request.temperature = None;
+                    continue;
+                }
+
                 let message = serde_json::from_str::<ApiErrorResponse>(&body)
                     .map(|e| e.error.message)
                     .unwrap_or(body);
@@ -337,13 +375,17 @@ impl LlmDriver for AnthropicDriver {
             })
             .collect();
 
-        let api_request = ApiRequest {
+        let mut api_request = ApiRequest {
             model: request.model.clone(),
             max_tokens: request.max_tokens,
             system,
             messages: api_messages,
             tools: api_tools,
-            temperature: Some(request.temperature),
+            temperature: if rejects_temperature(&request.model) {
+                None
+            } else {
+                Some(request.temperature)
+            },
             stream: true,
         };
 
@@ -386,6 +428,18 @@ impl LlmDriver for AnthropicDriver {
 
             if !resp.status().is_success() {
                 let body = resp.text().await.unwrap_or_default();
+
+                if status == 400
+                    && body.contains("temperature")
+                    && body.contains("deprecated")
+                    && api_request.temperature.is_some()
+                    && attempt < max_retries
+                {
+                    warn!(model = %api_request.model, "Stripping temperature for this model (stream)");
+                    api_request.temperature = None;
+                    continue;
+                }
+
                 let message = serde_json::from_str::<ApiErrorResponse>(&body)
                     .map(|e| e.error.message)
                     .unwrap_or(body);
@@ -826,6 +880,21 @@ fn convert_response(api: ApiResponse) -> CompletionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rejects_temperature_claude_5_family() {
+        assert!(rejects_temperature("claude-opus-5"));
+        assert!(rejects_temperature("claude-sonnet-5"));
+        assert!(rejects_temperature("claude-fable-5"));
+        assert!(rejects_temperature("CLAUDE-OPUS-5"));
+    }
+
+    #[test]
+    fn test_does_not_reject_temperature_pre_5_models() {
+        assert!(!rejects_temperature("claude-opus-4-6"));
+        assert!(!rejects_temperature("claude-sonnet-4-20250514"));
+        assert!(!rejects_temperature("claude-haiku-4-5-20251001"));
+    }
 
     #[test]
     fn test_convert_message_text() {
