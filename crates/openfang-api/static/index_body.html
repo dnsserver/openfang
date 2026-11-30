@@ -648,9 +648,14 @@
                             <!-- Render generated images above the raw result -->
                             <div x-show="tool._imageUrls && tool._imageUrls.length" style="padding:8px 12px;display:flex;flex-wrap:wrap;gap:8px">
                               <template x-for="iurl in (tool._imageUrls || [])" :key="iurl">
-                                <a :href="iurl" target="_blank" style="display:block">
-                                  <img :src="iurl" alt="Generated image" style="max-width:320px;max-height:320px;border-radius:8px;border:1px solid var(--border);cursor:pointer" loading="lazy">
-                                </a>
+                                <div style="position:relative;display:inline-block">
+                                  <a :href="iurl" target="_blank" style="display:block">
+                                    <img :src="iurl" alt="Generated image" style="max-width:320px;max-height:320px;border-radius:8px;border:1px solid var(--border);cursor:pointer" loading="lazy">
+                                  </a>
+                                  <button class="btn btn-ghost btn-sm" @click="downloadImage(iurl, $event)" title="Download image" style="position:absolute;top:6px;right:6px;background:var(--bg-elevated);padding:4px 6px;line-height:1">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                                  </button>
+                                </div>
                               </template>
                             </div>
                             <!-- Audio player for TTS results -->
@@ -2843,7 +2848,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
     <template x-if="page === 'hands'">
       <div x-data="handsPage">
         <div class="page-header"><h2>Hands</h2></div>
-        <div class="page-body" x-init="loadData()">
+        <div class="page-body" x-init="loadData(); loadActive()">
           <div class="info-card">
             <h4>Hands &mdash; Curated Autonomous Capability Packages</h4>
             <p>Hands are pre-configured AI agents that autonomously handle specific tasks. Each hand includes a tuned system prompt, required tools, and a dashboard for tracking work.</p>
@@ -2877,6 +2882,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                         <span style="font-size:1.4rem" x-text="hand.icon"></span>
                         <div class="card-header" style="margin:0" x-text="hand.name"></div>
                       </div>
+                      <span class="badge badge-success" x-show="hand.active" style="margin-right:4px">&#9679; Active</span>
                       <span class="badge" :class="hand.requirements_met ? 'badge-success' : 'badge-dim'" x-text="hand.requirements_met ? 'Ready' : 'Setup needed'"></span>
                     </div>
                     <div class="card-meta" x-text="hand.description"></div>
@@ -2902,7 +2908,10 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                     <!-- Actions -->
                     <div class="flex justify-between items-center mt-3">
                       <button class="btn btn-ghost btn-sm" @click="showDetail(hand.id)">Details</button>
-                      <button class="btn btn-primary btn-sm" @click="openSetupWizard(hand.id)" :disabled="setupLoading || activatingId === hand.id" x-text="setupLoading ? 'Loading...' : 'Activate'"></button>
+                      <div class="flex gap-2">
+                        <button class="btn btn-ghost btn-sm" x-show="hand.active" @click="tab = 'active'; loadActive()">Manage</button>
+                        <button class="btn btn-primary btn-sm" @click="openSetupWizard(hand.id)" :disabled="setupLoading || activatingId === hand.id" x-text="setupLoading ? 'Loading...' : 'Activate'"></button>
+                      </div>
                     </div>
                   </div>
                 </template>
@@ -2943,7 +2952,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                     </div>
 
                     <!-- Actions -->
-                    <div class="flex gap-2 mt-3">
+                    <div class="flex gap-2 mt-3" style="flex-wrap:wrap">
                       <button class="btn btn-ghost btn-sm" @click="loadStats(inst)">Stats</button>
                       <template x-if="isTraderHand(inst)">
                         <button class="btn btn-primary btn-sm" @click="openDashboard(inst)">Dashboard</button>
@@ -3236,9 +3245,10 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                     <!-- Optional instance name (for running multiple instances of the same hand) -->
                     <div class="mb-4">
                       <div class="text-xs text-dim mb-1" style="letter-spacing:0.5px;text-transform:uppercase">
-                        Instance name <span style="text-transform:none;letter-spacing:0;color:#888">(optional)</span>
+                        Instance name <span x-show="!setupWizard.alreadyActive" style="text-transform:none;letter-spacing:0;color:#888">(optional)</span>
+                        <span x-show="setupWizard.alreadyActive" style="text-transform:none;letter-spacing:0;color:var(--warn, #d97706)">(required)</span>
                       </div>
-                      <div class="text-xs text-dim mb-2">Leave empty for a single instance of this hand. Set a name to run multiple instances in parallel.</div>
+                      <div class="text-xs mb-2" :class="setupWizard.alreadyActive ? 'text-warn' : 'text-dim'" x-text="setupWizard.alreadyActive ? 'This hand is already active with no name. Set a unique name to run another instance alongside it.' : 'Leave empty for a single instance of this hand. Set a name to run multiple instances in parallel.'"></div>
                       <input type="text" class="form-input" x-model="setupWizard.instanceName" placeholder="e.g. clip-youtube, lead-q4-outreach" style="width:100%">
                     </div>
                     <template x-if="!setupHasSettings">
@@ -3339,7 +3349,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                       </template>
                       <!-- Step 3: Activate -->
                       <template x-if="setupStep === 3">
-                        <button class="btn btn-success btn-launch" @click="launchHand()" :disabled="activatingId" x-text="activatingId ? 'Activating...' : 'Activate ' + setupWizard.name"></button>
+                        <button class="btn btn-success btn-launch" @click="launchHand()" :disabled="activatingId || (setupWizard.alreadyActive && !(setupWizard.instanceName || '').trim())" x-text="activatingId ? 'Activating...' : 'Activate ' + setupWizard.name"></button>
                       </template>
                     </div>
                   </div>

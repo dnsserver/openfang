@@ -1,8 +1,27 @@
-//! Image generation — DALL-E 3, DALL-E 2, GPT-Image-1 via OpenAI API.
+//! Image generation — GPT-Image-1 via OpenAI API.
+//!
+//! DALL-E 2/3 support was removed after confirming live that this
+//! account's OpenAI API access no longer includes them ("The model
+//! 'dall-e-3' does not exist").
 
 use base64::Engine;
-use openfang_types::media::{GeneratedImage, ImageGenRequest, ImageGenResult};
+use openfang_types::media::{GeneratedImage, ImageGenRequest, ImageGenResult, IMAGE_GEN_MODEL};
 use tracing::warn;
+
+/// Build the OpenAI `images/generations` request body for `request`.
+///
+/// `response_format` is never sent — GPT-Image-1 doesn't recognize it and
+/// always returns `b64_json`. `generate_image` below still reads a `url`
+/// field per image if the response ever includes one instead.
+fn build_request_body(request: &ImageGenRequest) -> serde_json::Value {
+    serde_json::json!({
+        "model": IMAGE_GEN_MODEL,
+        "prompt": request.prompt,
+        "n": request.count,
+        "size": request.size,
+        "quality": request.quality,
+    })
+}
 
 /// Generate images via OpenAI's image generation API.
 ///
@@ -23,20 +42,7 @@ pub async fn generate_image(
     let api_key = std::env::var("OPENAI_API_KEY")
         .map_err(|_| "OPENAI_API_KEY not set. Image generation requires an OpenAI API key.")?;
 
-    let model_str = request.model.to_string();
-
-    let mut body = serde_json::json!({
-        "model": model_str,
-        "prompt": request.prompt,
-        "n": request.count,
-        "size": request.size,
-        "response_format": "b64_json",
-    });
-
-    // DALL-E 3 specific fields
-    if request.model == openfang_types::media::ImageGenModel::DallE3 {
-        body["quality"] = serde_json::json!(request.quality);
-    }
+    let body = build_request_body(request);
 
     // `image_gen_base_url` (config.media.image_gen_base_url) overrides the
     // hardcoded provider URL when set, allowing the same OpenAI-compat JSON
@@ -80,7 +86,7 @@ pub async fn generate_image(
 
     if let Some(data) = result.get("data").and_then(|d| d.as_array()) {
         for item in data {
-            let b64 = item
+            let mut b64 = item
                 .get("b64_json")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
@@ -89,6 +95,30 @@ pub async fn generate_image(
                 .get("url")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+
+            // Without `response_format` (now rejected by every model — see
+            // `build_request_body`), a model/account combination could in
+            // principle default to returning only a hosted `url` instead of
+            // `b64_json`. Downstream code (workspace save, upload-dir
+            // caching) only reads `data_base64`, so fetch and encode the
+            // URL ourselves rather than silently writing empty files.
+            if b64.is_empty() {
+                if let Some(ref u) = url {
+                    match client.get(u).send().await {
+                        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                            Ok(bytes) => {
+                                b64 = base64::engine::general_purpose::STANDARD.encode(&bytes)
+                            }
+                            Err(e) => warn!("Failed to read image bytes from {u}: {e}"),
+                        },
+                        Ok(resp) => warn!(
+                            "Fetching image from {u} returned HTTP {}",
+                            resp.status()
+                        ),
+                        Err(e) => warn!("Failed to fetch image from {u}: {e}"),
+                    }
+                }
+            }
 
             // SECURITY: bound image data size (max 10MB base64)
             if b64.len() > 10 * 1024 * 1024 {
@@ -117,7 +147,7 @@ pub async fn generate_image(
 
     Ok(ImageGenResult {
         images,
-        model: model_str,
+        model: IMAGE_GEN_MODEL.to_string(),
         revised_prompt,
     })
 }
@@ -165,15 +195,13 @@ pub fn save_images_to_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openfang_types::media::ImageGenModel;
 
     #[test]
     fn test_validate_valid_request() {
         let req = ImageGenRequest {
             prompt: "A beautiful sunset".to_string(),
-            model: ImageGenModel::DallE3,
             size: "1024x1024".to_string(),
-            quality: "hd".to_string(),
+            quality: "high".to_string(),
             count: 1,
         };
         assert!(req.validate().is_ok());
@@ -183,26 +211,11 @@ mod tests {
     fn test_validate_empty_prompt() {
         let req = ImageGenRequest {
             prompt: String::new(),
-            model: ImageGenModel::DallE3,
             size: "1024x1024".to_string(),
-            quality: "standard".to_string(),
+            quality: "auto".to_string(),
             count: 1,
         };
         assert!(req.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_dalle2_sizes() {
-        for size in &["256x256", "512x512", "1024x1024"] {
-            let req = ImageGenRequest {
-                prompt: "test".to_string(),
-                model: ImageGenModel::DallE2,
-                size: size.to_string(),
-                quality: "standard".to_string(),
-                count: 1,
-            };
-            assert!(req.validate().is_ok(), "Failed for size {size}");
-        }
     }
 
     #[test]
@@ -210,7 +223,6 @@ mod tests {
         for size in &["1024x1024", "1536x1024", "1024x1536"] {
             let req = ImageGenRequest {
                 prompt: "test".to_string(),
-                model: ImageGenModel::GptImage1,
                 size: size.to_string(),
                 quality: "auto".to_string(),
                 count: 2,
@@ -261,11 +273,42 @@ mod tests {
                 data_base64: base64::engine::general_purpose::STANDARD.encode([0u8; 8]),
                 url: None,
             }],
-            model: "dall-e-3".to_string(),
+            model: IMAGE_GEN_MODEL.to_string(),
             revised_prompt: None,
         };
         let paths = save_images_to_workspace(&result, workspace).unwrap();
         assert_eq!(paths.len(), 1);
         assert!(std::path::Path::new(&paths[0]).exists());
+    }
+
+    #[test]
+    fn test_never_sends_response_format() {
+        // Confirmed live against the real OpenAI API: this parameter 400s
+        // as "unknown_parameter" — gpt-image-1 always returns b64_json and
+        // doesn't recognize the field at all.
+        let req = ImageGenRequest {
+            prompt: "a robot".to_string(),
+            size: "1024x1024".to_string(),
+            quality: "auto".to_string(),
+            count: 1,
+        };
+        let body = build_request_body(&req);
+        assert!(
+            body.get("response_format").is_none(),
+            "must not send response_format: {body}"
+        );
+        assert_eq!(body["model"], IMAGE_GEN_MODEL);
+    }
+
+    #[test]
+    fn test_forwards_explicit_quality() {
+        let req = ImageGenRequest {
+            prompt: "a robot".to_string(),
+            size: "1024x1024".to_string(),
+            quality: "medium".to_string(),
+            count: 1,
+        };
+        let body = build_request_body(&req);
+        assert_eq!(body["quality"], "medium");
     }
 }

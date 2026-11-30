@@ -58,7 +58,7 @@ use openfang_kernel::OpenFangKernel;
 use openfang_runtime::kernel_handle::KernelHandle;
 use openfang_types::agent::AgentId;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 use openfang_runtime::str_utils::safe_truncate_str;
@@ -66,7 +66,6 @@ use openfang_runtime::str_utils::safe_truncate_str;
 /// Wraps `OpenFangKernel` to implement `ChannelBridgeHandle`.
 pub struct KernelBridgeAdapter {
     kernel: Arc<OpenFangKernel>,
-    started_at: Instant,
 }
 
 #[async_trait]
@@ -154,7 +153,12 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
     }
 
     async fn uptime_info(&self) -> String {
-        let uptime = self.started_at.elapsed();
+        // Use kernel.booted_at, not self.started_at — the latter is reset
+        // every time the channel bridge is (re)built, which happens on
+        // every daemon restart *and* every channel config reload (editing
+        // any channel via the dashboard, not just this one), making it
+        // read as "time since last reload" rather than real daemon uptime.
+        let uptime = self.kernel.booted_at.elapsed();
         let agents = self.list_agents().await.unwrap_or_default();
         let secs = uptime.as_secs();
         let hours = secs / 3600;
@@ -1028,7 +1032,8 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
         openfang_channels::types::HomeTabSnapshot {
             agents_total,
             agents_running,
-            uptime_seconds: self.started_at.elapsed().as_secs(),
+            // kernel.booted_at, not self.started_at — see uptime_info() above.
+            uptime_seconds: self.kernel.booted_at.elapsed().as_secs(),
             active_channels,
             total_tokens,
             total_cost_usd,
@@ -1230,7 +1235,6 @@ pub async fn start_channel_bridge_with_config(
 
     let handle = KernelBridgeAdapter {
         kernel: kernel.clone(),
-        started_at: Instant::now(),
     };
 
     // Collect all adapters to start
@@ -1895,7 +1899,6 @@ pub async fn start_channel_bridge_with_config(
 
     let bridge_handle: Arc<dyn ChannelBridgeHandle> = Arc::new(KernelBridgeAdapter {
         kernel: kernel.clone(),
-        started_at: Instant::now(),
     });
     let router = Arc::new(router);
     let mut manager = BridgeManager::new(bridge_handle, router);

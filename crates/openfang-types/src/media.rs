@@ -241,42 +241,24 @@ impl MediaAttachment {
     }
 }
 
-/// Supported image generation models.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ImageGenModel {
-    #[default]
-    DallE3,
-    DallE2,
-    #[serde(rename = "gpt-image-1")]
-    GptImage1,
-}
-
-impl std::fmt::Display for ImageGenModel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ImageGenModel::DallE3 => write!(f, "dall-e-3"),
-            ImageGenModel::DallE2 => write!(f, "dall-e-2"),
-            ImageGenModel::GptImage1 => write!(f, "gpt-image-1"),
-        }
-    }
-}
-
 /// Image generation request.
+///
+/// Only targets `gpt-image-1` — DALL-E 2/3 support was removed after
+/// confirming live that this account's OpenAI API access no longer
+/// includes them ("The model 'dall-e-3' does not exist"), and there's no
+/// value in keeping dead model-selection branches and per-model constraint
+/// tables around for options nobody can use.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageGenRequest {
     /// The prompt describing the image to generate.
     pub prompt: String,
-    /// Which model to use.
-    #[serde(default)]
-    pub model: ImageGenModel,
-    /// Image size (e.g., "1024x1024").
+    /// Image size — one of `IMAGE_GEN_SIZES`.
     #[serde(default = "default_image_size")]
     pub size: String,
-    /// Quality level (e.g., "standard", "hd").
+    /// Quality level — one of `IMAGE_GEN_QUALITIES`.
     #[serde(default = "default_image_quality")]
     pub quality: String,
-    /// Number of images to generate (1-4, DALL-E 3 only supports 1).
+    /// Number of images to generate (1-4).
     #[serde(default = "default_image_count")]
     pub count: u8,
 }
@@ -286,23 +268,25 @@ fn default_image_size() -> String {
 }
 
 fn default_image_quality() -> String {
-    "standard".to_string()
+    "auto".to_string()
 }
 
 fn default_image_count() -> u8 {
     1
 }
 
-/// Allowed sizes per model.
-pub const DALLE3_SIZES: &[&str] = &["1024x1024", "1792x1024", "1024x1792"];
-pub const DALLE2_SIZES: &[&str] = &["256x256", "512x512", "1024x1024"];
-pub const GPT_IMAGE1_SIZES: &[&str] = &["1024x1024", "1536x1024", "1024x1536"];
+/// Model string sent to the OpenAI API.
+pub const IMAGE_GEN_MODEL: &str = "gpt-image-1";
+/// Sizes gpt-image-1 accepts.
+pub const IMAGE_GEN_SIZES: &[&str] = &["1024x1024", "1536x1024", "1024x1536"];
+/// Quality values gpt-image-1 accepts.
+pub const IMAGE_GEN_QUALITIES: &[&str] = &["low", "medium", "high", "auto"];
 
 impl ImageGenRequest {
     /// Max prompt length in characters.
     pub const MAX_PROMPT_LEN: usize = 4000;
 
-    /// Validate the request against model-specific constraints.
+    /// Validate the request.
     pub fn validate(&self) -> Result<(), String> {
         // Prompt length
         if self.prompt.is_empty() {
@@ -324,59 +308,22 @@ impl ImageGenRequest {
             return Err("Prompt contains invalid control characters".into());
         }
 
-        // Model-specific size validation
-        let allowed_sizes = match self.model {
-            ImageGenModel::DallE3 => DALLE3_SIZES,
-            ImageGenModel::DallE2 => DALLE2_SIZES,
-            ImageGenModel::GptImage1 => GPT_IMAGE1_SIZES,
-        };
-        if !allowed_sizes.contains(&self.size.as_str()) {
+        if !IMAGE_GEN_SIZES.contains(&self.size.as_str()) {
             return Err(format!(
-                "Invalid size '{}' for {}. Allowed: {:?}",
-                self.size, self.model, allowed_sizes
+                "Invalid size '{}'. Allowed: {:?}",
+                self.size, IMAGE_GEN_SIZES
             ));
         }
 
-        // Count validation
-        match self.model {
-            ImageGenModel::DallE3 => {
-                if self.count != 1 {
-                    return Err("DALL-E 3 only supports count=1".into());
-                }
-            }
-            ImageGenModel::DallE2 | ImageGenModel::GptImage1 => {
-                if self.count == 0 || self.count > 4 {
-                    return Err(format!(
-                        "Invalid count {} for {}. Must be 1-4",
-                        self.count, self.model
-                    ));
-                }
-            }
+        if self.count == 0 || self.count > 4 {
+            return Err(format!("Invalid count {}. Must be 1-4", self.count));
         }
 
-        // Quality validation
-        match self.model {
-            ImageGenModel::DallE3 => {
-                if self.quality != "standard" && self.quality != "hd" {
-                    return Err(format!(
-                        "Invalid quality '{}' for DALL-E 3. Must be 'standard' or 'hd'",
-                        self.quality
-                    ));
-                }
-            }
-            _ => {
-                if self.quality != "standard"
-                    && self.quality != "auto"
-                    && self.quality != "high"
-                    && self.quality != "medium"
-                    && self.quality != "low"
-                {
-                    return Err(format!(
-                        "Invalid quality '{}'. Must be 'standard', 'auto', 'high', 'medium', or 'low'",
-                        self.quality
-                    ));
-                }
-            }
+        if !IMAGE_GEN_QUALITIES.contains(&self.quality.as_str()) {
+            return Err(format!(
+                "Invalid quality '{}'. Allowed: {:?}",
+                self.quality, IMAGE_GEN_QUALITIES
+            ));
         }
 
         Ok(())
@@ -597,19 +544,11 @@ mod tests {
     }
 
     #[test]
-    fn test_image_gen_model_display() {
-        assert_eq!(ImageGenModel::DallE3.to_string(), "dall-e-3");
-        assert_eq!(ImageGenModel::DallE2.to_string(), "dall-e-2");
-        assert_eq!(ImageGenModel::GptImage1.to_string(), "gpt-image-1");
-    }
-
-    #[test]
     fn test_image_gen_request_validate_valid() {
         let req = ImageGenRequest {
             prompt: "A sunset over mountains".to_string(),
-            model: ImageGenModel::DallE3,
             size: "1024x1024".to_string(),
-            quality: "hd".to_string(),
+            quality: "high".to_string(),
             count: 1,
         };
         assert!(req.validate().is_ok());
@@ -619,9 +558,8 @@ mod tests {
     fn test_image_gen_request_validate_empty_prompt() {
         let req = ImageGenRequest {
             prompt: String::new(),
-            model: ImageGenModel::DallE3,
             size: "1024x1024".to_string(),
-            quality: "standard".to_string(),
+            quality: "auto".to_string(),
             count: 1,
         };
         assert!(req.validate().is_err());
@@ -631,45 +569,45 @@ mod tests {
     fn test_image_gen_request_validate_bad_size() {
         let req = ImageGenRequest {
             prompt: "test".to_string(),
-            model: ImageGenModel::DallE3,
             size: "512x512".to_string(),
-            quality: "standard".to_string(),
+            quality: "auto".to_string(),
             count: 1,
         };
         assert!(req.validate().is_err());
     }
 
     #[test]
-    fn test_image_gen_request_validate_dalle3_count() {
+    fn test_image_gen_request_validate_bad_quality() {
         let req = ImageGenRequest {
             prompt: "test".to_string(),
-            model: ImageGenModel::DallE3,
             size: "1024x1024".to_string(),
-            quality: "standard".to_string(),
-            count: 2,
+            quality: "hd".to_string(), // dall-e-3 value, invalid for gpt-image-1
+            count: 1,
         };
         assert!(req.validate().is_err());
     }
 
     #[test]
-    fn test_image_gen_request_validate_dalle2_multi() {
-        let req = ImageGenRequest {
+    fn test_image_gen_request_validate_count_range() {
+        let mut req = ImageGenRequest {
             prompt: "test".to_string(),
-            model: ImageGenModel::DallE2,
-            size: "512x512".to_string(),
-            quality: "standard".to_string(),
+            size: "1024x1024".to_string(),
+            quality: "auto".to_string(),
             count: 4,
         };
         assert!(req.validate().is_ok());
+        req.count = 0;
+        assert!(req.validate().is_err());
+        req.count = 5;
+        assert!(req.validate().is_err());
     }
 
     #[test]
     fn test_image_gen_request_validate_control_chars() {
         let req = ImageGenRequest {
             prompt: "test\x00prompt".to_string(),
-            model: ImageGenModel::DallE3,
             size: "1024x1024".to_string(),
-            quality: "standard".to_string(),
+            quality: "auto".to_string(),
             count: 1,
         };
         assert!(req.validate().is_err());
@@ -682,15 +620,6 @@ mod tests {
         assert_eq!(json, "\"audio\"");
         let parsed: MediaType = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, mt);
-    }
-
-    #[test]
-    fn test_image_gen_model_serde_roundtrip() {
-        let m = ImageGenModel::GptImage1;
-        let json = serde_json::to_string(&m).unwrap();
-        assert_eq!(json, "\"gpt-image-1\"");
-        let parsed: ImageGenModel = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, m);
     }
 
     #[test]

@@ -1061,6 +1061,32 @@ function chatPage() {
       }).catch(function() {});
     },
 
+    // Generated images are served from GET /api/uploads/{id} with no
+    // Content-Disposition header, so a plain <a href> just navigates/opens
+    // the image instead of downloading it — worse still inside the desktop
+    // app's webview, which has no browser chrome to "Save Image As" from.
+    // Fetch the bytes ourselves and trigger a native save via a blob URL
+    // (same pattern already used by exportLogs() in logs.js).
+    async downloadImage(url, event) {
+      if (event) event.preventDefault();
+      try {
+        var resp = await fetch(url);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        var blob = await resp.blob();
+        var objectUrl = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = objectUrl;
+        var ext = (blob.type && blob.type.split('/')[1]) || 'png';
+        a.download = 'openfang-image-' + Date.now() + '.' + ext;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(objectUrl);
+      } catch (e) {
+        console.error('Could not download image:', e);
+      }
+    },
+
     // Process queued messages after current response completes
     _processQueue: function() {
       if (!this.messageQueue.length || this.sending) return;

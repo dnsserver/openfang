@@ -1047,15 +1047,14 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
         // --- Image generation tool ---
         ToolDefinition {
             name: "image_generate".to_string(),
-            description: "Generate images from a text prompt using DALL-E 3, DALL-E 2, or GPT-Image-1. Requires OPENAI_API_KEY. Generated images are saved to the workspace output/ directory.".to_string(),
+            description: "Generate images from a text prompt using OpenAI's gpt-image-1. Requires OPENAI_API_KEY. Generated images are saved to the workspace output/ directory.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Text description of the image to generate (max 4000 chars)" },
-                    "model": { "type": "string", "description": "Model to use: 'dall-e-3' (default), 'dall-e-2', or 'gpt-image-1'" },
-                    "size": { "type": "string", "description": "Image size: '1024x1024' (default), '1024x1792', '1792x1024', '256x256', '512x512'" },
-                    "quality": { "type": "string", "description": "Quality: 'hd' (default for dall-e-3) or 'standard'" },
-                    "count": { "type": "integer", "description": "Number of images to generate (1-4, default: 1). DALL-E 3 only supports 1." }
+                    "size": { "type": "string", "description": "Image size: '1024x1024' (default), '1536x1024', or '1024x1536'." },
+                    "quality": { "type": "string", "description": "Quality: 'low', 'medium', 'high', or 'auto' (default)." },
+                    "count": { "type": "integer", "description": "Number of images to generate (1-4, default: 1)." }
                 },
                 "required": ["prompt"]
             }),
@@ -3083,7 +3082,7 @@ async fn tool_media_transcribe(
 // Image generation tool
 // ---------------------------------------------------------------------------
 
-/// Generate images from a text prompt.
+/// Generate images from a text prompt via gpt-image-1.
 async fn tool_image_generate(
     input: &serde_json::Value,
     workspace_root: Option<&Path>,
@@ -3093,25 +3092,12 @@ async fn tool_image_generate(
         .as_str()
         .ok_or("Missing 'prompt' parameter")?;
 
-    let model_str = input["model"].as_str().unwrap_or("dall-e-3");
-    let model = match model_str {
-        "dall-e-3" | "dalle3" | "dalle-3" => openfang_types::media::ImageGenModel::DallE3,
-        "dall-e-2" | "dalle2" | "dalle-2" => openfang_types::media::ImageGenModel::DallE2,
-        "gpt-image-1" | "gpt_image_1" => openfang_types::media::ImageGenModel::GptImage1,
-        _ => {
-            return Err(format!(
-                "Unknown image model: {model_str}. Use 'dall-e-3', 'dall-e-2', or 'gpt-image-1'."
-            ))
-        }
-    };
-
     let size = input["size"].as_str().unwrap_or("1024x1024").to_string();
-    let quality = input["quality"].as_str().unwrap_or("hd").to_string();
+    let quality = input["quality"].as_str().unwrap_or("auto").to_string();
     let count = input["count"].as_u64().unwrap_or(1).min(4) as u8;
 
     let request = openfang_types::media::ImageGenRequest {
         prompt: prompt.to_string(),
-        model,
         size,
         quality,
         count,

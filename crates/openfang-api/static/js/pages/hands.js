@@ -124,6 +124,12 @@ function handsPage() {
         }
         // Initialize optional instance name (for multi-instance hands).
         data.instanceName = '';
+        // An unnamed instance already exists — the API rejects a second
+        // unnamed activation, so require a unique name up front instead of
+        // letting the user hit that error after filling out the whole form.
+        data.alreadyActive = this.instances.some(function(i) {
+          return i.hand_id === handId && !i.instance_name;
+        });
         this.setupWizard = data;
         // Skip deps step if no requirements
         var hasReqs = data.requirements && data.requirements.length > 0;
@@ -392,6 +398,10 @@ function handsPage() {
     async launchHand() {
       if (!this.setupWizard) return;
       var handId = this.setupWizard.id;
+      if (this.setupWizard.alreadyActive && !(this.setupWizard.instanceName || '').trim()) {
+        this.showToast('This hand is already active — set a unique instance name to run another one.');
+        return;
+      }
       // Sync API key inputs from step 1 into settings values
       if (this.setupWizard.requirements) {
         for (var i = 0; i < this.setupWizard.requirements.length; i++) {
