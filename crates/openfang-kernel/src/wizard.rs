@@ -169,6 +169,7 @@ impl SetupWizard {
             capabilities: caps,
             tools: HashMap::new(),
             skills: intent.skills.clone(),
+            skills_disabled: false,
             mcp_servers: vec![],
             metadata: HashMap::new(),
             tags: vec![],

@@ -123,7 +123,7 @@
   <rect x="670" y="318" width="200" height="110" rx="8" fill="url(#ext)" opacity="0.12" stroke="#06b6d4" stroke-width="1"/>
   <text x="690" y="337" fill="#22d3ee" font-size="9" font-weight="600" letter-spacing="1">SKILLS + HANDS</text>
   <text x="690" y="354" fill="#a5f3fc" font-size="10">60 bundled skills</text>
-  <text x="690" y="369" fill="#a5f3fc" font-size="10">7 autonomous Hands</text>
+  <text x="690" y="369" fill="#a5f3fc" font-size="10">10 autonomous Hands</text>
   <text x="690" y="384" fill="#a5f3fc" font-size="10">SKILL.md parser</text>
   <text x="690" y="399" fill="#a5f3fc" font-size="10">FangHub marketplace</text>
   <text x="690" y="414" fill="#a5f3fc" font-size="10">Injection scanner</text>

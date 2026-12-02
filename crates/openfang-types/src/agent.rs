@@ -456,6 +456,11 @@ pub struct AgentManifest {
     /// Installed skill references (empty = all skills available).
     #[serde(default, deserialize_with = "crate::serde_compat::vec_lenient")]
     pub skills: Vec<String>,
+    /// When true, the agent gets no skills at all: no skill tools, no skill
+    /// summary and no skill prompt context, regardless of `skills`. Set by the
+    /// kernel for hands that declare an explicit `skills = []` in HAND.toml.
+    #[serde(default)]
+    pub skills_disabled: bool,
     /// MCP server allowlist (empty = all connected MCP servers available).
     #[serde(default, deserialize_with = "crate::serde_compat::vec_lenient")]
     pub mcp_servers: Vec<String>,
@@ -555,6 +560,7 @@ impl Default for AgentManifest {
             profile: None,
             tools: HashMap::new(),
             skills: Vec::new(),
+            skills_disabled: false,
             mcp_servers: Vec::new(),
             metadata: HashMap::new(),
             tags: Vec::new(),
@@ -815,6 +821,7 @@ mod tests {
             profile: None,
             tools: HashMap::new(),
             skills: vec![],
+            skills_disabled: false,
             mcp_servers: vec![],
             metadata: HashMap::new(),
             tags: vec!["test".to_string()],
@@ -1346,5 +1353,29 @@ memory_write = ["self.*"]
             manifest.capabilities.memory_write,
             vec!["self.*".to_string()]
         );
+    }
+
+    #[test]
+    fn test_manifest_skills_disabled_defaults_false() {
+        let toml_str = r#"
+name = "no-skills-field"
+"#;
+        let manifest: AgentManifest = toml::from_str(toml_str).unwrap();
+        assert!(!manifest.skills_disabled);
+        assert!(manifest.skills.is_empty(), "empty skills = all skills");
+
+        let toml_str = r#"
+name = "empty-skills"
+skills = []
+"#;
+        let manifest: AgentManifest = toml::from_str(toml_str).unwrap();
+        assert!(
+            !manifest.skills_disabled,
+            "agent.toml `skills = []` must keep meaning all skills"
+        );
+
+        let json: AgentManifest = serde_json::from_str(r#"{"name":"j"}"#).unwrap();
+        assert!(!json.skills_disabled);
+        assert!(!AgentManifest::default().skills_disabled);
     }
 }

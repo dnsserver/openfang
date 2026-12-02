@@ -401,6 +401,7 @@ mod tests {
                 profile: None,
                 tools: HashMap::new(),
                 skills: vec![],
+                skills_disabled: false,
                 mcp_servers: vec![],
                 metadata: HashMap::new(),
                 tags: vec![],
