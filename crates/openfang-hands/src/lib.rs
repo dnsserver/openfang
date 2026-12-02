@@ -372,9 +372,12 @@ pub struct HandDefinition {
     /// Tools the agent needs access to.
     #[serde(default)]
     pub tools: Vec<String>,
-    /// Skill allowlist for the spawned agent (empty = all).
+    /// Skill allowlist for the spawned agent.
+    ///
+    /// `None` (field absent in HAND.toml) = all skills; `Some([])` (explicit
+    /// `skills = []`) = no skills; `Some(names)` = only the named skills.
     #[serde(default)]
-    pub skills: Vec<String>,
+    pub skills: Option<Vec<String>>,
     /// MCP server allowlist for the spawned agent (empty = all).
     #[serde(default)]
     pub mcp_servers: Vec<String>,
@@ -905,5 +908,50 @@ metrics = []
         assert_eq!(def.id, "test");
         assert_eq!(def.name, "Test Hand");
         assert_eq!(def.agent.name, "test-hand");
+    }
+
+    fn hand_toml_with_skills_line(skills_line: &str) -> String {
+        format!(
+            r#"
+id = "skills-test"
+name = "Skills Test Hand"
+description = "skills semantics"
+category = "development"
+tools = ["file_read"]
+{skills_line}
+
+[agent]
+name = "skills-test-hand"
+description = "Test agent"
+system_prompt = "You are a test agent."
+"#
+        )
+    }
+
+    #[test]
+    fn hand_skills_absent_is_none() {
+        let def: HandDefinition = toml::from_str(&hand_toml_with_skills_line("")).unwrap();
+        assert_eq!(
+            def.skills, None,
+            "absent `skills` must mean all skills (None)"
+        );
+    }
+
+    #[test]
+    fn hand_skills_explicit_empty_is_some_empty() {
+        let def: HandDefinition =
+            toml::from_str(&hand_toml_with_skills_line("skills = []")).unwrap();
+        assert_eq!(
+            def.skills,
+            Some(vec![]),
+            "explicit `skills = []` must mean no skills (Some(empty))"
+        );
+    }
+
+    #[test]
+    fn hand_skills_named_is_some_list() {
+        let def: HandDefinition =
+            toml::from_str(&hand_toml_with_skills_line(r#"skills = ["x"]"#)).unwrap();
+        assert_eq!(def.skills, Some(vec!["x".to_string()]));
     }
 }

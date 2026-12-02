@@ -526,6 +526,7 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
                         message: message.clone(),
                         model_override: None,
                         timeout_secs: None,
+                        fresh_session: false,
                     },
                     delivery: openfang_types::scheduler::CronDelivery::None,
                     delivery_targets: Vec::new(),

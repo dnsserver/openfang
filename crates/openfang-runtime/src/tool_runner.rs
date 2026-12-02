@@ -1073,7 +1073,7 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "action": {
                         "type": "object",
-                        "description": "Action: {\"kind\":\"system_event\",\"text\":\"...\"} or {\"kind\":\"agent_turn\",\"message\":\"...\",\"timeout_secs\":300}"
+                        "description": "Action: {\"kind\":\"system_event\",\"text\":\"...\"} or {\"kind\":\"agent_turn\",\"message\":\"...\",\"timeout_secs\":300,\"fresh_session\":false}. Set fresh_session to true to run each agent_turn in its own per-job session that is cleared before every run (no prior conversation history), leaving your main conversation untouched. Default: false"
                     },
                     "delivery": {
                         "type": "object",

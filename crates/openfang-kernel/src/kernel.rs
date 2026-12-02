@@ -1895,6 +1895,58 @@ impl OpenFangKernel {
         sender_id: Option<String>,
         sender_name: Option<String>,
     ) -> KernelResult<AgentLoopResult> {
+        self.send_message_inner(
+            agent_id,
+            message,
+            kernel_handle,
+            content_blocks,
+            sender_id,
+            sender_name,
+            None,
+        )
+        .await
+    }
+
+    /// Send a message to an LLM agent in an explicit side session instead of
+    /// the agent's active session.
+    ///
+    /// The agent's active `session_id` is not changed, and the canonical
+    /// (cross-channel) session is neither read nor appended to. Used by cron
+    /// jobs with `fresh_session` set.
+    pub async fn send_message_in_session(
+        &self,
+        agent_id: AgentId,
+        message: &str,
+        kernel_handle: Option<Arc<dyn KernelHandle>>,
+        session_id: SessionId,
+    ) -> KernelResult<AgentLoopResult> {
+        self.send_message_inner(
+            agent_id,
+            message,
+            kernel_handle,
+            None,
+            None,
+            None,
+            Some(session_id),
+        )
+        .await
+    }
+
+    /// Shared body of the non-streaming send path.
+    ///
+    /// `session_override` replaces the agent's active session for LLM agents
+    /// (see [`Self::send_message_in_session`]); WASM and Python agents ignore it.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_message_inner(
+        &self,
+        agent_id: AgentId,
+        message: &str,
+        kernel_handle: Option<Arc<dyn KernelHandle>>,
+        content_blocks: Option<Vec<openfang_types::message::ContentBlock>>,
+        sender_id: Option<String>,
+        sender_name: Option<String>,
+        session_override: Option<SessionId>,
+    ) -> KernelResult<AgentLoopResult> {
         // Acquire per-agent lock to serialize concurrent messages for the same agent.
         // This prevents session corruption when multiple messages arrive in quick
         // succession (e.g. rapid voice messages via Telegram). Messages for different
@@ -1931,6 +1983,7 @@ impl OpenFangKernel {
                 content_blocks,
                 sender_id,
                 sender_name,
+                session_override,
             )
             .await
         };
@@ -2203,11 +2256,16 @@ impl OpenFangKernel {
                 base_system_prompt: manifest.model.system_prompt.clone(),
                 granted_tools: tools.iter().map(|t| t.name.clone()).collect(),
                 recalled_memories: vec![],
-                skill_summary: Self::build_skill_summary_from(&skill_snapshot, &manifest.skills),
-                skill_prompt_context: Self::collect_prompt_context_from(
-                    &skill_snapshot,
-                    &manifest.skills,
-                ),
+                skill_summary: if manifest.skills_disabled {
+                    String::new()
+                } else {
+                    Self::build_skill_summary_from(&skill_snapshot, &manifest.skills)
+                },
+                skill_prompt_context: if manifest.skills_disabled {
+                    String::new()
+                } else {
+                    Self::collect_prompt_context_from(&skill_snapshot, &manifest.skills)
+                },
                 mcp_summary: if mcp_tool_count > 0 {
                     self.build_mcp_summary(&manifest.mcp_servers)
                 } else {
@@ -2637,18 +2695,25 @@ impl OpenFangKernel {
         content_blocks: Option<Vec<openfang_types::message::ContentBlock>>,
         sender_id: Option<String>,
         sender_name: Option<String>,
+        session_override: Option<SessionId>,
     ) -> KernelResult<AgentLoopResult> {
         // Check metering quota before starting
         self.metering
             .check_quota(agent_id, &entry.manifest.resources)
             .map_err(KernelError::OpenFang)?;
 
+        // A side session (e.g. a cron job's `fresh_session`) runs in isolation:
+        // it skips compaction (which always targets the active session) and
+        // neither reads from nor writes to the canonical session.
+        let is_side_session = session_override.is_some();
+        let session_id = session_override.unwrap_or(entry.session_id);
+
         let mut session = self
             .memory
-            .get_session(entry.session_id)
+            .get_session(session_id)
             .map_err(KernelError::OpenFang)?
             .unwrap_or_else(|| openfang_memory::session::Session {
-                id: entry.session_id,
+                id: session_id,
                 agent_id,
                 messages: Vec::new(),
                 context_window_tokens: 0,
@@ -2656,7 +2721,7 @@ impl OpenFangKernel {
             });
 
         // Pre-emptive compaction: compact before LLM call if session is large or quota headroom is low
-        {
+        if !is_side_session {
             use openfang_runtime::compactor::{
                 estimate_token_count, needs_compaction as check_compact,
                 needs_compaction_by_tokens, CompactionConfig,
@@ -2786,11 +2851,16 @@ impl OpenFangKernel {
                 base_system_prompt: manifest.model.system_prompt.clone(),
                 granted_tools: tools.iter().map(|t| t.name.clone()).collect(),
                 recalled_memories: vec![], // Recalled in agent_loop, not here
-                skill_summary: Self::build_skill_summary_from(&skill_snapshot, &manifest.skills),
-                skill_prompt_context: Self::collect_prompt_context_from(
-                    &skill_snapshot,
-                    &manifest.skills,
-                ),
+                skill_summary: if manifest.skills_disabled {
+                    String::new()
+                } else {
+                    Self::build_skill_summary_from(&skill_snapshot, &manifest.skills)
+                },
+                skill_prompt_context: if manifest.skills_disabled {
+                    String::new()
+                } else {
+                    Self::collect_prompt_context_from(&skill_snapshot, &manifest.skills)
+                },
                 mcp_summary: if mcp_tool_count > 0 {
                     self.build_mcp_summary(&manifest.mcp_servers)
                 } else {
@@ -2809,11 +2879,14 @@ impl OpenFangKernel {
                     .state_dir
                     .as_ref()
                     .and_then(|s| read_identity_file(s, "MEMORY.md")),
-                canonical_context: self
-                    .memory
-                    .canonical_context(agent_id, None)
-                    .ok()
-                    .and_then(|(s, _)| s),
+                canonical_context: if is_side_session {
+                    None
+                } else {
+                    self.memory
+                        .canonical_context(agent_id, None)
+                        .ok()
+                        .and_then(|(s, _)| s)
+                },
                 user_name,
                 channel_type: None,
                 is_subagent: manifest
@@ -2974,7 +3047,7 @@ impl OpenFangKernel {
         .map_err(KernelError::OpenFang)?;
 
         // Append new messages to canonical session for cross-channel memory
-        if session.messages.len() > messages_before {
+        if !is_side_session && session.messages.len() > messages_before {
             let new_messages = session.messages[messages_before..].to_vec();
             if let Err(e) = self.memory.append_canonical(agent_id, &new_messages, None) {
                 warn!("Failed to update canonical session: {e}");
@@ -3792,6 +3865,21 @@ impl OpenFangKernel {
         } else {
             def.agent.model.clone()
         };
+        // A "default" provider also inherits the default_model's auth/endpoint,
+        // unless the hand set them explicitly. Without this, spawn falls back to
+        // the catalog's env var (e.g. ANTHROPIC_API_KEY) and the default URL.
+        let (hand_api_key_env, hand_base_url) = if def.agent.provider == "default" {
+            let dm = &self.config.default_model;
+            (
+                def.agent
+                    .api_key_env
+                    .clone()
+                    .or_else(|| (!dm.api_key_env.is_empty()).then(|| dm.api_key_env.clone())),
+                def.agent.base_url.clone().or_else(|| dm.base_url.clone()),
+            )
+        } else {
+            (def.agent.api_key_env.clone(), def.agent.base_url.clone())
+        };
 
         // When a custom instance_name is provided, use it as the agent name so multiple
         // instances of the same hand type can coexist. Falls back to the HAND.toml name
@@ -3810,8 +3898,8 @@ impl OpenFangKernel {
                 max_tokens: def.agent.max_tokens,
                 temperature: def.agent.temperature,
                 system_prompt: def.agent.system_prompt.clone(),
-                api_key_env: def.agent.api_key_env.clone(),
-                base_url: def.agent.base_url.clone(),
+                api_key_env: hand_api_key_env,
+                base_url: hand_base_url,
             },
             capabilities: ManifestCapabilities {
                 tools: def.tools.clone(),
@@ -3839,7 +3927,9 @@ impl OpenFangKernel {
             } else {
                 ScheduleMode::default()
             },
-            skills: def.skills.clone(),
+            // HAND.toml: absent `skills` = all skills, explicit `skills = []` = none.
+            skills: def.skills.clone().unwrap_or_default(),
+            skills_disabled: def.skills.as_ref().is_some_and(|s| s.is_empty()),
             mcp_servers: def.mcp_servers.clone(),
             // Hands are curated packages — if they declare shell_exec, grant full exec access
             exec_policy: if def.tools.iter().any(|t| t == "shell_exec") {
@@ -5210,6 +5300,7 @@ impl OpenFangKernel {
                 message,
                 model_override: None,
                 timeout_secs: None,
+                fresh_session: false,
             },
             delivery: CronDelivery::None,
             delivery_targets: Vec::new(),
@@ -6163,11 +6254,12 @@ impl OpenFangKernel {
 
         // Look up agent entry for profile, skill/MCP allowlists, and declared tools
         let entry = self.registry.get(agent_id);
-        let (skill_allowlist, mcp_allowlist, tool_profile) = entry
+        let (skill_allowlist, skills_disabled, mcp_allowlist, tool_profile) = entry
             .as_ref()
             .map(|e| {
                 (
                     e.manifest.skills.clone(),
+                    e.manifest.skills_disabled,
                     e.manifest.mcp_servers.clone(),
                     e.manifest.profile.clone(),
                 )
@@ -6221,7 +6313,9 @@ impl OpenFangKernel {
         // then by declared tools).
         // When a workspace-aware snapshot is provided, use it so that workspace
         // skill overrides are reflected in the tool list sent to the LLM.
-        let skill_tools = if let Some(snapshot) = skill_snapshot {
+        let skill_tools = if skills_disabled {
+            Vec::new()
+        } else if let Some(snapshot) = skill_snapshot {
             if skill_allowlist.is_empty() {
                 snapshot.all_tool_definitions()
             } else {
@@ -6565,6 +6659,41 @@ impl OpenFangKernel {
         context_parts.join("\n\n")
     }
 
+    /// Get the dedicated session for a `fresh_session` cron job, emptied and
+    /// ready for a new run.
+    ///
+    /// One session per job (label `cron:<job_id>`) is reused across runs so
+    /// sessions don't pile up; its messages are cleared before every run.
+    /// The agent's active session is not changed.
+    fn reset_cron_job_session(
+        &self,
+        agent_id: AgentId,
+        job_id: openfang_types::scheduler::CronJobId,
+    ) -> KernelResult<SessionId> {
+        let label = format!("cron:{job_id}");
+        let existing = self
+            .memory
+            .find_session_by_label(agent_id, &label)
+            .map_err(KernelError::OpenFang)?;
+        match existing {
+            Some(mut session) => {
+                session.messages.clear();
+                session.context_window_tokens = 0;
+                self.memory
+                    .save_session(&session)
+                    .map_err(KernelError::OpenFang)?;
+                Ok(session.id)
+            }
+            None => {
+                let session = self
+                    .memory
+                    .create_session_with_label(agent_id, Some(&label))
+                    .map_err(KernelError::OpenFang)?;
+                Ok(session.id)
+            }
+        }
+    }
+
     /// Execute a cron job on demand and deliver its result.
     ///
     /// This is the same logic used by the background cron tick loop, extracted
@@ -6600,6 +6729,7 @@ impl OpenFangKernel {
             CronAction::AgentTurn {
                 message,
                 timeout_secs,
+                fresh_session,
                 ..
             } => {
                 let timeout_s = timeout_secs.unwrap_or(120);
@@ -6607,12 +6737,17 @@ impl OpenFangKernel {
                 let delivery = job.delivery.clone();
                 let delivery_targets = job.delivery_targets.clone();
                 let kh: Arc<dyn KernelHandle> = self.clone();
-                match tokio::time::timeout(
-                    timeout,
-                    self.send_message_with_handle(agent_id, message, Some(kh), None, None),
-                )
-                .await
-                {
+                let run = async {
+                    if *fresh_session {
+                        let session_id = self.reset_cron_job_session(agent_id, job_id)?;
+                        self.send_message_in_session(agent_id, message, Some(kh), session_id)
+                            .await
+                    } else {
+                        self.send_message_with_handle(agent_id, message, Some(kh), None, None)
+                            .await
+                    }
+                };
+                match tokio::time::timeout(timeout, run).await {
                     Ok(Ok(result)) => {
                         // Multi-destination fan-out (never aborts the job on delivery error).
                         cron_fan_out_targets(self, job_name, &result.response, &delivery_targets)
@@ -7956,6 +8091,7 @@ mod tests {
             profile: None,
             tools: HashMap::new(),
             skills: vec![],
+            skills_disabled: false,
             mcp_servers: vec![],
             metadata: HashMap::new(),
             tags: vec![],
@@ -8000,6 +8136,7 @@ mod tests {
             profile: None,
             tools: HashMap::new(),
             skills: vec![],
+            skills_disabled: false,
             mcp_servers: vec![],
             metadata: HashMap::new(),
             tags: vec![],
@@ -8051,6 +8188,7 @@ mod tests {
             profile: None,
             tools: HashMap::new(),
             skills: vec![],
+            skills_disabled: false,
             mcp_servers: vec![],
             metadata: HashMap::new(),
             tags: vec![],
@@ -8108,6 +8246,7 @@ mod tests {
             profile: None,
             tools: HashMap::new(),
             skills: vec![],
+            skills_disabled: false,
             mcp_servers: vec![],
             metadata: HashMap::new(),
             tags: vec![],
@@ -8222,6 +8361,7 @@ mod tests {
             profile: None,
             tools: HashMap::new(),
             skills: vec![],
+            skills_disabled: false,
             mcp_servers: vec![],
             metadata: HashMap::new(),
             tags,
@@ -8408,6 +8548,173 @@ mod tests {
         assert!(
             entry.manifest.tool_blocklist.is_empty(),
             "hand activation should not set a runtime blocklist by default"
+        );
+
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn test_hand_explicit_empty_skills_disables_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("openfang-kernel-hand-skills-test");
+        // A user skill that provides a tool, so "all skills" is observable.
+        let skill_dir = home_dir.join("skills").join("probe-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("skill.toml"),
+            r#"
+[skill]
+name = "probe-skill"
+version = "0.1.0"
+description = "Probe skill"
+
+[runtime]
+type = "python"
+entry = "main.py"
+
+[[tools.provided]]
+name = "probe_skill_tool"
+description = "A probe tool"
+input_schema = { type = "object" }
+"#,
+        )
+        .unwrap();
+
+        let config = KernelConfig {
+            home_dir: home_dir.clone(),
+            data_dir: home_dir.join("data"),
+            ..KernelConfig::default()
+        };
+        let kernel = OpenFangKernel::boot_with_config(config).expect("kernel boots");
+
+        let hand_toml = |id: &str, skills_line: &str| {
+            format!(
+                r#"
+id = "{id}"
+name = "{id}"
+description = "skills semantics test"
+category = "development"
+{skills_line}
+
+[agent]
+name = "{id}-agent"
+description = "Test agent"
+system_prompt = "You are a test agent."
+"#
+            )
+        };
+        kernel
+            .hand_registry
+            .install_from_content(&hand_toml("no-skills-hand", "skills = []"), "")
+            .expect("install no-skills hand");
+        kernel
+            .hand_registry
+            .install_from_content(&hand_toml("all-skills-hand", ""), "")
+            .expect("install all-skills hand");
+
+        let tool_names = |hand_id: &str| -> (AgentManifest, Vec<String>) {
+            let instance = kernel
+                .activate_hand(hand_id, HashMap::new(), None)
+                .expect("hand should activate");
+            let agent_id = instance.agent_id.expect("hand agent id");
+            let entry = kernel.registry.get(agent_id).expect("hand agent entry");
+            let names = kernel
+                .available_tools(agent_id)
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            (entry.manifest, names)
+        };
+
+        // Control: absent `skills` = all skills, skill tool is visible.
+        let (all_manifest, all_tools) = tool_names("all-skills-hand");
+        assert!(!all_manifest.skills_disabled);
+        assert!(all_manifest.skills.is_empty());
+        assert!(
+            all_tools.iter().any(|t| t == "probe_skill_tool"),
+            "control: hand without `skills` must see skill tools, got {all_tools:?}"
+        );
+
+        // Explicit `skills = []` = no skills.
+        let (none_manifest, none_tools) = tool_names("no-skills-hand");
+        assert!(
+            none_manifest.skills_disabled,
+            "explicit skills = [] must set skills_disabled"
+        );
+        assert!(
+            !none_tools.iter().any(|t| t == "probe_skill_tool"),
+            "hand with skills = [] must not get skill tools, got {none_tools:?}"
+        );
+
+        // Bundled pr-reviewer hand declares skills = [].
+        let pr = kernel
+            .activate_hand("pr-reviewer", HashMap::new(), None)
+            .expect("pr-reviewer should activate");
+        let pr_entry = kernel
+            .registry
+            .get(pr.agent_id.expect("pr-reviewer agent id"))
+            .expect("pr-reviewer entry");
+        assert!(pr_entry.manifest.skills_disabled);
+
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn test_hand_default_provider_inherits_default_model_auth_and_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("openfang-kernel-hand-default-model-test");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let config = KernelConfig {
+            home_dir: home_dir.clone(),
+            data_dir: home_dir.join("data"),
+            default_model: openfang_types::config::DefaultModelConfig {
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-5".to_string(),
+                api_key_env: "PSI_MODEL_PLACEHOLDER".to_string(),
+                base_url: Some("http://127.0.0.1:47749/proxy".to_string()),
+                ..Default::default()
+            },
+            ..KernelConfig::default()
+        };
+        let kernel = OpenFangKernel::boot_with_config(config).expect("kernel boots");
+
+        kernel
+            .hand_registry
+            .install_from_content(
+                r#"
+id = "default-model-hand"
+name = "default-model-hand"
+description = "default model inheritance test"
+category = "development"
+
+[agent]
+name = "default-model-hand-agent"
+description = "Test agent"
+provider = "default"
+model = "default"
+system_prompt = "You are a test agent."
+"#,
+                "",
+            )
+            .expect("install default-model hand");
+
+        let instance = kernel
+            .activate_hand("default-model-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let entry = kernel
+            .registry
+            .get(instance.agent_id.expect("hand agent id"))
+            .expect("hand agent entry");
+
+        assert_eq!(entry.manifest.model.provider, "anthropic");
+        assert_eq!(
+            entry.manifest.model.api_key_env.as_deref(),
+            Some("PSI_MODEL_PLACEHOLDER")
+        );
+        assert_eq!(
+            entry.manifest.model.base_url.as_deref(),
+            Some("http://127.0.0.1:47749/proxy")
         );
 
         kernel.shutdown();
@@ -9411,5 +9718,82 @@ system_prompt = "You are a test agent."
         let contents = std::fs::read_to_string(user_workspace.path().join("pre-existing.txt"))
             .expect("read pre-existing");
         assert_eq!(contents, "hello", "must not overwrite user files");
+    }
+
+    // A `fresh_session` cron job gets one reusable side session per job,
+    // cleared before each run, and never touches the agent's main session.
+    #[test]
+    fn test_reset_cron_job_session_reuses_and_clears_without_touching_main() {
+        use openfang_types::message::Message;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("openfang-kernel-cron-fresh-session-test");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let config = KernelConfig {
+            home_dir: home_dir.clone(),
+            data_dir: home_dir.join("data"),
+            ..KernelConfig::default()
+        };
+        let kernel = OpenFangKernel::boot_with_config(config).expect("kernel boots");
+
+        let agent_id = kernel
+            .spawn_agent(test_manifest(
+                "cron-fresh",
+                "cron fresh session test",
+                vec![],
+            ))
+            .expect("spawn agent");
+        let main_session_id = kernel.registry.get(agent_id).unwrap().session_id;
+
+        // Seed the main session with history that must survive.
+        let mut main = kernel
+            .memory
+            .get_session(main_session_id)
+            .unwrap()
+            .unwrap_or_else(|| openfang_memory::session::Session {
+                id: main_session_id,
+                agent_id,
+                messages: Vec::new(),
+                context_window_tokens: 0,
+                label: None,
+            });
+        main.messages.push(Message::user("main history"));
+        kernel.memory.save_session(&main).unwrap();
+
+        let job_id = openfang_types::scheduler::CronJobId::new();
+        let first = kernel.reset_cron_job_session(agent_id, job_id).unwrap();
+        assert_ne!(first, main_session_id);
+
+        // Simulate a run writing into the job session.
+        let mut job_session = kernel.memory.get_session(first).unwrap().unwrap();
+        assert_eq!(
+            job_session.label.as_deref(),
+            Some(&*format!("cron:{job_id}"))
+        );
+        job_session.messages.push(Message::user("cron run 1"));
+        job_session.messages.push(Message::assistant("done"));
+        kernel.memory.save_session(&job_session).unwrap();
+
+        // Next run reuses the same session, emptied.
+        let second = kernel.reset_cron_job_session(agent_id, job_id).unwrap();
+        assert_eq!(first, second);
+        let job_session = kernel.memory.get_session(second).unwrap().unwrap();
+        assert!(job_session.messages.is_empty());
+
+        // A different job gets its own session.
+        let other = kernel
+            .reset_cron_job_session(agent_id, openfang_types::scheduler::CronJobId::new())
+            .unwrap();
+        assert_ne!(other, first);
+
+        // Main session and active session id are untouched.
+        assert_eq!(
+            kernel.registry.get(agent_id).unwrap().session_id,
+            main_session_id
+        );
+        let main = kernel.memory.get_session(main_session_id).unwrap().unwrap();
+        assert_eq!(main.messages.len(), 1);
+
+        kernel.shutdown();
     }
 }

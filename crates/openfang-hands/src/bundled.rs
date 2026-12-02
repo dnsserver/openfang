@@ -50,6 +50,11 @@ pub fn bundled_hands() -> Vec<(&'static str, &'static str, &'static str)> {
             include_str!("../bundled/infisical-sync/HAND.toml"),
             include_str!("../bundled/infisical-sync/SKILL.md"),
         ),
+        (
+            "pr-reviewer",
+            include_str!("../bundled/pr-reviewer/HAND.toml"),
+            include_str!("../bundled/pr-reviewer/SKILL.md"),
+        ),
     ]
 }
 
@@ -81,7 +86,7 @@ mod tests {
     #[test]
     fn bundled_hands_count() {
         let hands = bundled_hands();
-        assert_eq!(hands.len(), 9);
+        assert_eq!(hands.len(), 10);
     }
 
     #[test]
@@ -421,6 +426,83 @@ mod tests {
             def.agent.temperature < 0.2,
             "security hand should use low temperature"
         );
+    }
+
+    #[test]
+    fn parse_pr_reviewer_hand() {
+        let (id, toml_content, skill_content) = bundled_hands()
+            .into_iter()
+            .find(|(id, _, _)| *id == "pr-reviewer")
+            .expect("pr-reviewer hand must be in bundled_hands()");
+        let def = parse_bundled(id, toml_content, skill_content).unwrap();
+        assert_eq!(def.id, "pr-reviewer");
+        assert_eq!(def.category, crate::HandCategory::Development);
+        assert!(def.skill_content.is_some());
+        // Explicit `skills = []` = no skills
+        assert_eq!(
+            def.skills,
+            Some(vec![]),
+            "pr-reviewer must declare skills = []"
+        );
+
+        // Requirements
+        let has_binary = |bin: &str| {
+            def.requires.iter().any(|r| {
+                matches!(r.requirement_type, crate::RequirementType::Binary) && r.check_value == bin
+            })
+        };
+        assert!(has_binary("gh"), "must require gh binary");
+        assert!(has_binary("git"), "must require git binary");
+        assert!(
+            def.requires
+                .iter()
+                .any(|r| r.key == "GH_TOKEN" && r.check_value == "GH_TOKEN"),
+            "must require GH_TOKEN"
+        );
+
+        // Settings
+        let poll = def
+            .settings
+            .iter()
+            .find(|s| s.key == "poll_interval_minutes")
+            .expect("must have poll interval setting");
+        assert_eq!(poll.setting_type, crate::HandSettingType::Select);
+        assert_eq!(poll.default, "15");
+        let opts: Vec<&str> = poll.options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(opts, vec!["1", "5", "15", "30"]);
+        let repo = def
+            .settings
+            .iter()
+            .find(|s| s.key == "repo_filter")
+            .expect("must have repo filter setting");
+        assert_eq!(repo.setting_type, crate::HandSettingType::Text);
+
+        // Tools
+        for tool in [
+            "shell_exec",
+            "file_read",
+            "file_write",
+            "cron_create",
+            "cron_list",
+            "cron_cancel",
+            "memory_store",
+        ] {
+            assert!(def.tools.iter().any(|t| t == tool), "must have tool {tool}");
+        }
+        assert!(
+            !def.tools.iter().any(|t| t == "schedule_create"),
+            "must NOT have schedule_create"
+        );
+
+        // Dashboard
+        assert_eq!(
+            def.dashboard.metrics.len(),
+            6,
+            "must have 6 dashboard metrics"
+        );
+
+        // Agent config
+        assert!(!def.agent.system_prompt.trim().is_empty());
     }
 
     #[test]

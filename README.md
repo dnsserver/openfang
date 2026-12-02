@@ -75,7 +75,7 @@ Each Hand bundles:
 
 All compiled into the binary. No downloading, no pip install, no Docker pull.
 
-### The 7 Bundled Hands
+### The 10 Bundled Hands
 
 | Hand | What It Actually Does |
 |------|----------------------|
@@ -86,6 +86,9 @@ All compiled into the binary. No downloading, no pip install, no Docker pull.
 | **Researcher** | Deep autonomous researcher. Cross-references multiple sources, evaluates credibility using CRAAP criteria (Currency, Relevance, Authority, Accuracy, Purpose), generates cited reports with APA formatting, supports multiple languages. |
 | **Twitter** | Autonomous Twitter/X account manager. Creates content in 7 rotating formats, schedules posts for optimal engagement, responds to mentions, tracks performance metrics. Has an approval queue, so nothing posts without your OK. |
 | **Browser** | Web automation agent. Navigates sites, fills forms, clicks buttons, handles multi-step workflows. Uses Playwright bridge with session persistence. **Mandatory purchase approval gate**: it will never spend your money without explicit confirmation. |
+| **Trader** | Market intelligence and trading engine. Multi-signal analysis, adversarial bull/bear reasoning, calibrated confidence scoring, strict risk management, and portfolio-level analytics. Runs in analysis-only, paper, or live mode, with an approval gate on live trades. |
+| **Infisical Sync** | Secrets synchronisation with a self-hosted Infisical instance. Authenticates with a machine identity, pulls secrets into the local credential vault on a schedule, and pushes new local secrets back to Infisical on demand. |
+| **PR Reviewer** | GitHub pull request reviewer. Polls GitHub (via the `gh` CLI with `GH_TOKEN`) for PRs where you are a requested reviewer or @mentioned by a collaborator, reviews them from a shallow checkout, and posts an APPROVE (when LGTM) or COMMENT review as you. Re-reviews on an explicit re-request or a new mention. |
 
 ```bash
 # Activate the Researcher Hand. It starts working immediately.
@@ -240,7 +243,7 @@ openfang-channels    40 messaging adapters with rate limiting, DM/group policies
 openfang-memory      SQLite persistence, vector embeddings, canonical sessions, compaction
 openfang-types       Core types, taint tracking, Ed25519 manifest signing, model catalog
 openfang-skills      60 bundled skills, SKILL.md parser, FangHub marketplace
-openfang-hands       7 autonomous Hands, HAND.toml parser, lifecycle management
+openfang-hands       10 autonomous Hands, HAND.toml parser, lifecycle management
 openfang-extensions  25 MCP templates, AES-256-GCM credential vault, OAuth2 PKCE
 openfang-wire        OFP P2P protocol with HMAC-SHA256 mutual authentication
 openfang-cli         CLI with daemon management, TUI dashboard, MCP server mode

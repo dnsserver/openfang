@@ -1520,7 +1520,13 @@ pub async fn get_agent(
                 "greeting_style": entry.identity.greeting_style,
             },
             "skills": entry.manifest.skills,
-            "skills_mode": if entry.manifest.skills.is_empty() { "all" } else { "allowlist" },
+            "skills_mode": if entry.manifest.skills_disabled {
+                "none"
+            } else if entry.manifest.skills.is_empty() {
+                "all"
+            } else {
+                "allowlist"
+            },
             "mcp_servers": entry.manifest.mcp_servers,
             "mcp_servers_mode": if entry.manifest.mcp_servers.is_empty() { "all" } else { "allowlist" },
             "fallback_models": entry.manifest.fallback_models,
@@ -7518,7 +7524,9 @@ pub async fn get_agent_skills(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .skill_names();
-    let mode = if entry.manifest.skills.is_empty() {
+    let mode = if entry.manifest.skills_disabled {
+        "none"
+    } else if entry.manifest.skills.is_empty() {
         "all"
     } else {
         "allowlist"
