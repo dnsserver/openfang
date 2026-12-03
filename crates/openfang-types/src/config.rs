@@ -3485,6 +3485,19 @@ impl KernelConfig {
                 ));
             }
         }
+        if self.slack_archive.enabled {
+            let archive = &self.slack_archive;
+            for (field, name) in [
+                ("user_token_env", &archive.user_token_env),
+                ("app_token_env", &archive.app_token_env),
+            ] {
+                if name.trim().is_empty() {
+                    warnings.push(format!("Slack archive enabled but {field} is empty"));
+                } else if std::env::var(name).unwrap_or_default().is_empty() {
+                    warnings.push(format!("Slack archive enabled but {name} is not set"));
+                }
+            }
+        }
         if let Some(ref wa) = self.channels.whatsapp {
             if std::env::var(&wa.access_token_env)
                 .unwrap_or_default()
@@ -4758,5 +4771,82 @@ shell_env_passthrough = ["*"]
 "#;
         let policy: ExecPolicy = toml::from_str(toml_str).unwrap();
         assert_eq!(policy.shell_env_passthrough, vec!["*"]);
+    }
+
+    fn slack_archive_warnings(config: &KernelConfig) -> Vec<String> {
+        config
+            .validate()
+            .into_iter()
+            .filter(|w| w.starts_with("Slack archive"))
+            .collect()
+    }
+
+    #[test]
+    fn test_validate_slack_archive_disabled_no_warnings() {
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = false;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_DISABLED_USER".into();
+        config.slack_archive.app_token_env = String::new();
+        assert!(slack_archive_warnings(&config).is_empty());
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_unset_env() {
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_UNSET_USER".into();
+        config.slack_archive.app_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_UNSET_APP".into();
+        assert_eq!(
+            slack_archive_warnings(&config),
+            vec![
+                "Slack archive enabled but OPENFANG_TEST_SLACK_ARCHIVE_UNSET_USER is not set"
+                    .to_string(),
+                "Slack archive enabled but OPENFANG_TEST_SLACK_ARCHIVE_UNSET_APP is not set"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_empty_names() {
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = String::new();
+        config.slack_archive.app_token_env = "   ".into();
+        assert_eq!(
+            slack_archive_warnings(&config),
+            vec![
+                "Slack archive enabled but user_token_env is empty".to_string(),
+                "Slack archive enabled but app_token_env is empty".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_empty_env_value() {
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_USER", "");
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_USER".into();
+        config.slack_archive.app_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_APP".into();
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_APP", "xapp-test");
+        assert_eq!(
+            slack_archive_warnings(&config),
+            vec![
+                "Slack archive enabled but OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_USER is not set"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_env_set_no_warnings() {
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_SET_USER", "xoxp-test");
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_SET_APP", "xapp-test");
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_SET_USER".into();
+        config.slack_archive.app_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_SET_APP".into();
+        assert!(slack_archive_warnings(&config).is_empty());
     }
 }

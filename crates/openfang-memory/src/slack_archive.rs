@@ -675,6 +675,45 @@ fn migrate_v1(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+impl SlackArchiveStore {
+    /// Find users whose ID, handle or display name equals `query`
+    /// case-insensitively (exact match, not substring). Surrounding
+    /// whitespace and one leading `@` are stripped first; an empty query
+    /// returns no users. Results are ordered by ID.
+    pub fn find_users(&self, query: &str) -> OpenFangResult<Vec<ArchiveUser>> {
+        let trimmed = query.trim();
+        let needle = trimmed.strip_prefix('@').unwrap_or(trimmed).to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, handle, display_name, is_bot FROM users ORDER BY id")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ArchiveUser {
+                    id: row.get(0)?,
+                    handle: row.get(1)?,
+                    display_name: row.get(2)?,
+                    is_bot: row.get(3)?,
+                })
+            })
+            .map_err(db_err)?;
+        let mut found = Vec::new();
+        for user in rows {
+            let user = user.map_err(db_err)?;
+            if [&user.id, &user.handle, &user.display_name]
+                .iter()
+                .any(|field| field.to_lowercase() == needle)
+            {
+                found.push(user);
+            }
+        }
+        Ok(found)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

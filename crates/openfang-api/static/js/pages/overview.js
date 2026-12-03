@@ -11,6 +11,7 @@ function overviewPage() {
     providers: [],
     mcpServers: [],
     skillCount: 0,
+    slackArchive: null,
     loading: true,
     loadError: '',
     refreshTimer: null,
@@ -28,7 +29,8 @@ function overviewPage() {
           this.loadChannels(),
           this.loadProviders(),
           this.loadMcpServers(),
-          this.loadSkills()
+          this.loadSkills(),
+          this.loadSlackArchive()
         ]);
         this.lastRefresh = Date.now();
       } catch(e) {
@@ -50,7 +52,8 @@ function overviewPage() {
           this.loadChannels(),
           this.loadProviders(),
           this.loadMcpServers(),
-          this.loadSkills()
+          this.loadSkills(),
+          this.loadSlackArchive()
         ]);
         this.lastRefresh = Date.now();
       } catch(e) { /* silent */ }
@@ -136,6 +139,31 @@ function overviewPage() {
         var data = await OpenFangAPI.get('/api/skills');
         this.skillCount = (data.skills || []).length;
       } catch(e) { this.skillCount = 0; }
+    },
+
+    // Slack archive status; null (card hidden) when disabled or unavailable
+    async loadSlackArchive() {
+      try {
+        var data = await OpenFangAPI.get('/api/slack-archive/status');
+        this.slackArchive = data && data.enabled ? data : null;
+      } catch(e) { this.slackArchive = null; }
+    },
+
+    get slackArchiveState() {
+      var s = this.slackArchive;
+      if (!s) return { label: '', cls: '' };
+      if (!s.running && s.last_error) return { label: 'Not running', cls: 'badge-error' };
+      if (s.connected) return { label: 'Connected', cls: 'badge-success' };
+      return { label: 'Disconnected', cls: 'badge-error' };
+    },
+
+    get slackArchiveBackfill() {
+      var b = (this.slackArchive && this.slackArchive.backfill) || {};
+      var total = b.total || 0;
+      var done = b.done || 0;
+      if (total <= 0) return '';
+      if (done < total) return done + '/' + total;
+      return 'Complete';
     },
 
     get configuredProviders() {

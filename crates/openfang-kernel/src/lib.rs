@@ -21,6 +21,8 @@ pub mod pairing;
 pub mod probe;
 pub mod registry;
 pub mod scheduler;
+pub mod slack_archive;
+pub mod slack_archive_sync;
 pub mod supervisor;
 pub mod triggers;
 pub mod whatsapp_gateway;

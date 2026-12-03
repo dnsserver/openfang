@@ -185,6 +185,8 @@ pub struct OpenFangKernel {
     agent_msg_locks: dashmap::DashMap<AgentId, Arc<tokio::sync::Mutex<()>>>,
     /// Weak self-reference for trigger dispatch (set after Arc wrapping).
     self_handle: OnceLock<Weak<OpenFangKernel>>,
+    /// Slack archive: the live archive once sync has started, plus its status.
+    pub slack_archive: Arc<crate::slack_archive::SlackArchiveHandle>,
 }
 
 /// Bounded in-memory delivery receipt tracker.
@@ -1172,6 +1174,9 @@ impl OpenFangKernel {
         let initial_bindings = config.bindings.clone();
         let initial_broadcast = config.broadcast.clone();
         let auto_reply_engine = crate::auto_reply::AutoReplyEngine::new(config.auto_reply.clone());
+        let slack_archive = Arc::new(crate::slack_archive::SlackArchiveHandle::new(
+            config.slack_archive.enabled,
+        ));
 
         let kernel = Self {
             config,
@@ -1227,6 +1232,7 @@ impl OpenFangKernel {
             fallback_providers_override: std::sync::RwLock::new(None),
             agent_msg_locks: dashmap::DashMap::new(),
             self_handle: OnceLock::new(),
+            slack_archive,
         };
 
         // Wire HAND.toml load events into the Merkle audit chain so reload
@@ -4702,6 +4708,11 @@ impl OpenFangKernel {
         count
     }
 
+    /// Current status of the Slack archive.
+    pub fn slack_archive_status(&self) -> crate::slack_archive::SlackArchiveStatus {
+        self.slack_archive.status()
+    }
+
     /// Start background loops for all non-reactive agents.
     ///
     /// Must be called after the kernel is wrapped in `Arc` (e.g., from the daemon).
@@ -4807,6 +4818,20 @@ impl OpenFangKernel {
             tokio::spawn(async move {
                 kernel.start_ofp_node().await;
             });
+        }
+
+        // Start the Slack archive (backfill + Socket Mode live sync) if enabled
+        if self.config.slack_archive.enabled {
+            let cfg = self.config.slack_archive.clone();
+            let user_token = self.resolve_credential(&cfg.user_token_env);
+            let app_token = self.resolve_credential(&cfg.app_token_env);
+            let home_dir = self.config.home_dir.clone();
+            let handle = Arc::clone(&self.slack_archive);
+            let shutdown = self.supervisor.subscribe();
+            info!("Starting Slack archive");
+            tokio::spawn(crate::slack_archive_sync::start(
+                cfg, user_token, app_token, home_dir, handle, shutdown,
+            ));
         }
 
         // Probe local providers for reachability and model discovery.
@@ -8232,6 +8257,43 @@ impl KernelHandle for OpenFangKernel {
         job_json: serde_json::Value,
     ) -> Result<String, String> {
         self.create_cron_job_from_json(agent_id, job_json, CronCreator::Agent)
+    }
+
+    async fn slack_search(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.slack_archive.archive_or_err()?.search(input)
+    }
+
+    async fn slack_thread(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.slack_archive.archive_or_err()?.thread(input)
+    }
+
+    async fn slack_messages(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.slack_archive.archive_or_err()?.messages(input)
+    }
+
+    async fn slack_dm_self(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.slack_archive.archive_or_err()?.dm_self(input).await
+    }
+
+    async fn slack_summary_save(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.slack_archive.archive_or_err()?.summary_save(input)
+    }
+
+    async fn slack_summary_previous(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.slack_archive.archive_or_err()?.summary_previous(input)
+    }
+
+    async fn slack_summary_list(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.slack_archive.archive_or_err()?.summary_list(input)
     }
 
     async fn cron_list(&self, agent_id: &str) -> Result<Vec<serde_json::Value>, String> {
