@@ -3,6 +3,7 @@
 //! Uses Slack Socket Mode WebSocket (app token) for receiving events and the
 //! Web API (bot token) for sending responses. No external Slack crate.
 
+use crate::slack_api::{parse_auth_test, resolve_display_name, SlackApiError};
 use crate::slack_normalize::{conversation_kind, message_thread_ts, message_ts, ts_to_datetime};
 use crate::types::{
     split_message, ChannelAdapter, ChannelContent, ChannelMessage, ChannelType, ChannelUser,
@@ -233,17 +234,20 @@ impl SlackAdapter {
                 .json()
                 .await?;
 
-            if resp["ok"].as_bool() == Some(true) {
-                let user_id = resp["user_id"].as_str().unwrap_or("unknown").to_string();
-                return Ok(user_id);
+            match parse_auth_test(&resp) {
+                Ok(_) => return Ok(resp["user_id"].as_str().unwrap_or("unknown").to_string()),
+                Err(SlackApiError::Api { code, .. }) => {
+                    if attempt == 0
+                        && code == "token_expired"
+                        && self.try_refresh_bot_token().await.is_ok()
+                    {
+                        token = self.current_bot_token().await;
+                        continue;
+                    }
+                    return Err(format!("Slack auth.test failed: {code}").into());
+                }
+                Err(e) => return Err(e.into()),
             }
-
-            let err = resp["error"].as_str().unwrap_or("unknown error");
-            if attempt == 0 && err == "token_expired" && self.try_refresh_bot_token().await.is_ok() {
-                token = self.current_bot_token().await;
-                continue;
-            }
-            return Err(format!("Slack auth.test failed: {err}").into());
         }
         unreachable!()
     }
@@ -529,7 +533,13 @@ impl ChannelAdapter for SlackAdapter {
                                 {
                                     let token = bot_tokens.read().await.0.as_str().to_string();
                                     msg.sender.display_name =
-                                        resolve_display_name(&client, &token, &user_name_cache, user_id)
+                                        resolve_display_name(
+                                            &client,
+                                            SLACK_API_BASE,
+                                            &token,
+                                            &user_name_cache,
+                                            user_id,
+                                        )
                                             .await;
                                 }
 
@@ -728,75 +738,6 @@ fn build_home_tab_blocks(stats: &HomeTabSnapshot) -> Vec<serde_json::Value> {
             "text": { "type": "mrkdwn", "text": format!("*Configured providers*\n{providers_text}") }
         }),
     ]
-}
-
-/// Resolve a Slack user ID to a human display name via `users.info`.
-///
-/// Falls back to the raw ID on any failure (missing `users:read` scope,
-/// network error, deactivated/deleted user) so a lookup failure never blocks
-/// message delivery — it just means the agent sees "U0123456" instead of a
-/// name for that message, same as before this existed.
-///
-/// A Slack profile's `display_name` is often an empty string (many users
-/// never set one), so this falls back to `real_name`, then the bot-facing
-/// `name`, before giving up and returning the raw ID.
-async fn resolve_display_name(
-    client: &reqwest::Client,
-    bot_token: &str,
-    cache: &DashMap<String, String>,
-    user_id: &str,
-) -> String {
-    if let Some(name) = cache.get(user_id) {
-        return name.clone();
-    }
-
-    let resp = match client
-        .get(format!("{SLACK_API_BASE}/users.info"))
-        .header("Authorization", format!("Bearer {bot_token}"))
-        .query(&[("user", user_id)])
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Slack users.info request failed for {user_id}: {e}");
-            return user_id.to_string();
-        }
-    };
-
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("Slack users.info response parse error for {user_id}: {e}");
-            return user_id.to_string();
-        }
-    };
-
-    if body["ok"].as_bool() != Some(true) {
-        warn!(
-            "Slack users.info failed for {user_id}: {}",
-            body["error"].as_str().unwrap_or("unknown error")
-        );
-        return user_id.to_string();
-    }
-
-    let name = extract_display_name(&body, user_id);
-    cache.insert(user_id.to_string(), name.clone());
-    name
-}
-
-/// Pick a display name out of a `users.info` response body, falling back
-/// through `profile.display_name` -> `real_name` -> `name` -> the raw ID.
-/// Pulled out of `resolve_display_name` so the fallback chain is testable
-/// without a network call.
-fn extract_display_name(body: &serde_json::Value, user_id: &str) -> String {
-    body["user"]["profile"]["display_name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| body["user"]["real_name"].as_str())
-        .or_else(|| body["user"]["name"].as_str())
-        .unwrap_or(user_id)
-        .to_string()
 }
 
 /// Publish the App Home "Home" tab for `user_id` via `views.publish`.
@@ -1248,57 +1189,6 @@ mod tests {
             true,
         );
         assert_eq!(adapter.current_bot_token().await, "xoxb-initial");
-    }
-
-    #[test]
-    fn test_extract_display_name_prefers_profile_display_name() {
-        let body = serde_json::json!({
-            "user": {
-                "profile": { "display_name": "denis" },
-                "real_name": "Denis Babani",
-                "name": "denis.babani"
-            }
-        });
-        assert_eq!(extract_display_name(&body, "U123"), "denis");
-    }
-
-    #[test]
-    fn test_extract_display_name_falls_back_to_real_name_when_display_name_empty() {
-        // Common case: most Slack users never set a custom display name,
-        // so profile.display_name is present but an empty string, not absent.
-        let body = serde_json::json!({
-            "user": {
-                "profile": { "display_name": "" },
-                "real_name": "Denis Babani",
-                "name": "denis.babani"
-            }
-        });
-        assert_eq!(extract_display_name(&body, "U123"), "Denis Babani");
-    }
-
-    #[test]
-    fn test_extract_display_name_falls_back_to_name_when_real_name_missing() {
-        let body = serde_json::json!({
-            "user": { "profile": {}, "name": "denis.babani" }
-        });
-        assert_eq!(extract_display_name(&body, "U123"), "denis.babani");
-    }
-
-    #[test]
-    fn test_extract_display_name_falls_back_to_raw_id_when_all_missing() {
-        let body = serde_json::json!({ "user": {} });
-        assert_eq!(extract_display_name(&body, "U123"), "U123");
-    }
-
-    #[tokio::test]
-    async fn test_resolve_display_name_cache_hit_skips_network() {
-        // A bogus base URL would fail immediately if this ever tried to hit
-        // the network — the cache hit must return before that's possible.
-        let cache = DashMap::new();
-        cache.insert("U123".to_string(), "Denis Babani".to_string());
-        let client = reqwest::Client::new();
-        let name = resolve_display_name(&client, "xoxb-fake", &cache, "U123").await;
-        assert_eq!(name, "Denis Babani");
     }
 
     fn sample_home_tab_stats() -> HomeTabSnapshot {
