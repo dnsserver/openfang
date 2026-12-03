@@ -1162,6 +1162,9 @@ pub struct KernelConfig {
     pub network: NetworkConfig,
     /// Channel bridge configuration (Telegram, etc.).
     pub channels: ChannelsConfig,
+    /// Slack workspace archive (user-token mirror of conversations) configuration.
+    #[serde(default)]
+    pub slack_archive: SlackArchiveConfig,
     /// API authentication key. When set, all API endpoints (except /api/health)
     /// require a `Authorization: Bearer <key>` header.
     /// If empty, the API is unauthenticated (local development only).
@@ -1502,6 +1505,7 @@ impl Default for KernelConfig {
             memory: MemoryConfig::default(),
             network: NetworkConfig::default(),
             channels: ChannelsConfig::default(),
+            slack_archive: SlackArchiveConfig::default(),
             api_key: String::new(),
             mode: KernelMode::default(),
             language: "en".to_string(),
@@ -1587,6 +1591,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("memory", &self.memory)
             .field("network", &self.network)
             .field("channels", &self.channels)
+            .field("slack_archive", &self.slack_archive)
             .field(
                 "api_key",
                 &if self.api_key.is_empty() {
@@ -2069,6 +2074,45 @@ impl Default for SlackConfig {
             auto_thread_reply: true,
             thread_ttl_hours: 24,
             unfurl_links: true,
+        }
+    }
+}
+
+/// Slack workspace archive configuration.
+///
+/// Mirrors the user's Slack conversations into a local store using a user
+/// token (xoxp-) for history/backfill and an app-level token (xapp-) for
+/// Socket Mode live events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlackArchiveConfig {
+    /// Whether the archive is enabled (default: false).
+    pub enabled: bool,
+    /// Name of the credential holding the user token (xoxp-).
+    pub user_token_env: String,
+    /// Name of the credential holding the app-level token (xapp-).
+    pub app_token_env: String,
+    /// Archive database path (None = `<home_dir>/slack/messages.db`).
+    pub db_path: Option<PathBuf>,
+    /// Conversation IDs to exclude from archiving.
+    #[serde(default, deserialize_with = "deserialize_string_or_int_vec")]
+    pub exclude_channels: Vec<String>,
+    /// Days of history to backfill on first sync (default: 30).
+    pub backfill_days: u32,
+    /// Days to retain archived messages (default: 365).
+    pub retention_days: u32,
+}
+
+impl Default for SlackArchiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            user_token_env: "SLACK_USER_TOKEN".to_string(),
+            app_token_env: "SLACK_ARCHIVE_APP_TOKEN".to_string(),
+            db_path: None,
+            exclude_channels: vec![],
+            backfill_days: 30,
+            retention_days: 365,
         }
     }
 }
