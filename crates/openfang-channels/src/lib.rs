@@ -17,6 +17,7 @@ pub mod signal;
 pub mod slack;
 pub mod slack_api;
 pub mod slack_normalize;
+pub mod slack_socket;
 pub mod teams;
 pub mod telegram;
 pub mod twitch;
