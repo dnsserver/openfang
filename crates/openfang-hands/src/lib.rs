@@ -316,18 +316,98 @@ fn default_temperature() -> f32 {
     0.7
 }
 
+// ─── Hand watches ────────────────────────────────────────────────────────────
+
+/// Bounds for `HandWatch::every_secs` (same as the cron `Every` schedule).
+const MIN_WATCH_EVERY_SECS: u64 = 60;
+const MAX_WATCH_EVERY_SECS: u64 = 86_400;
+/// Max length of a watch name (`^[a-z0-9][a-z0-9_-]{0,47}$`).
+const MAX_WATCH_NAME_LEN: usize = 48;
+
+/// A kernel-side probe declared in HAND.toml (`[[watches]]`).
+///
+/// On activation the kernel upserts one probe cron job per watch, named
+/// `hand-watch-<hand_id>-<name>` and owned by the hand's agent. Its `env`
+/// entries are passed to this probe only, never to the agent's shell.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandWatch {
+    /// Unique per hand; must match `^[a-z0-9][a-z0-9_-]{0,47}$`.
+    pub name: String,
+    /// Probe interval in seconds (60..=86400).
+    pub every_secs: u64,
+    /// Agent-turn message template (`{{items}}`, `{{count}}`).
+    pub message: String,
+    /// Env entries for this probe only: `NAME` or `TARGET=SOURCE`.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Run the wake turn in a dedicated per-job session (default: true).
+    #[serde(default = "default_true")]
+    pub fresh_session: bool,
+    /// When false, the first successful run only seeds the seen ids.
+    #[serde(default)]
+    pub wake_on_first: bool,
+    /// Agent-turn timeout in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// What the probe runs. Hand settings may be interpolated into argv
+    /// elements and the URL as `{{setting_key}}`.
+    pub source: openfang_types::scheduler::ProbeSource,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_valid_watch_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name.len() <= MAX_WATCH_NAME_LEN
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Validate a hand's `[[watches]]`: unique, well-formed names, `every_secs`
+/// within the cron `Every` bounds, and valid env entries.
+pub fn validate_watches(watches: &[HandWatch]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for watch in watches {
+        if !is_valid_watch_name(&watch.name) {
+            return Err(format!(
+                "invalid watch name \"{}\": must match ^[a-z0-9][a-z0-9_-]{{0,47}}$",
+                watch.name
+            ));
+        }
+        if !seen.insert(watch.name.as_str()) {
+            return Err(format!("duplicate watch name \"{}\"", watch.name));
+        }
+        if !(MIN_WATCH_EVERY_SECS..=MAX_WATCH_EVERY_SECS).contains(&watch.every_secs) {
+            return Err(format!(
+                "watch \"{}\": every_secs {} out of range ({MIN_WATCH_EVERY_SECS}..={MAX_WATCH_EVERY_SECS})",
+                watch.name, watch.every_secs
+            ));
+        }
+        for entry in &watch.env {
+            openfang_types::scheduler::parse_probe_env_entry(entry)
+                .map_err(|e| format!("watch \"{}\": {e}", watch.name))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct HandTomlWrapper {
     hand: HandDefinition,
 }
 
 /// Parse HAND.toml content, supporting both flat format and `[hand]` table format.
+///
+/// Also validates `[[watches]]` (see [`validate_watches`]).
 pub fn parse_hand_toml(content: &str) -> Result<HandDefinition, toml::de::Error> {
-    if let Ok(def) = toml::from_str::<HandDefinition>(content) {
-        return Ok(def);
-    }
-    let wrapper: HandTomlWrapper = toml::from_str(content)?;
-    Ok(wrapper.hand)
+    let def = match toml::from_str::<HandDefinition>(content) {
+        Ok(def) => def,
+        Err(_) => toml::from_str::<HandTomlWrapper>(content)?.hand,
+    };
+    validate_watches(&def.watches).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+    Ok(def)
 }
 
 /// Recursively copy a directory and all its contents.
@@ -392,6 +472,9 @@ pub struct HandDefinition {
     /// Dashboard metrics schema.
     #[serde(default)]
     pub dashboard: HandDashboard,
+    /// Kernel-side probes (no LLM) that wake the hand's agent on new items.
+    #[serde(default)]
+    pub watches: Vec<HandWatch>,
     /// Bundled skill content (populated at load time, not in TOML).
     #[serde(skip)]
     pub skill_content: Option<String>,
@@ -908,6 +991,109 @@ metrics = []
         assert_eq!(def.id, "test");
         assert_eq!(def.name, "Test Hand");
         assert_eq!(def.agent.name, "test-hand");
+    }
+
+    fn hand_toml_with_watches(watches: &str) -> String {
+        format!(
+            r#"
+id = "watch-test"
+name = "Watch Test Hand"
+description = "A test hand"
+category = "development"
+
+[agent]
+name = "watch-test-hand"
+description = "Test agent"
+system_prompt = "You are a test agent."
+
+{watches}
+"#
+        )
+    }
+
+    fn watch_block(name: &str) -> String {
+        format!(
+            r#"
+[[watches]]
+name = "{name}"
+every_secs = 60
+message = "new: {{{{items}}}}"
+[watches.source]
+type = "command"
+argv = ["echo", "[]"]
+"#
+        )
+    }
+
+    #[test]
+    fn parse_hand_toml_watch_command_source_defaults() {
+        let toml_str = hand_toml_with_watches(
+            r#"
+[[watches]]
+name = "notif_1"
+every_secs = 120
+message = "new items: {{items}}"
+env = ["GH_TOKEN=GH_NOTIFY_TOKEN"]
+[watches.source]
+type = "command"
+argv = ["gh", "api", "notifications"]
+"#,
+        );
+        let def = parse_hand_toml(&toml_str).unwrap();
+        assert_eq!(def.watches.len(), 1);
+        let w = &def.watches[0];
+        assert_eq!(w.name, "notif_1");
+        assert_eq!(w.every_secs, 120);
+        assert_eq!(w.message, "new items: {{items}}");
+        assert_eq!(w.env, vec!["GH_TOKEN=GH_NOTIFY_TOKEN".to_string()]);
+        assert!(w.fresh_session, "fresh_session defaults to true");
+        assert!(!w.wake_on_first, "wake_on_first defaults to false");
+        assert_eq!(w.timeout_secs, None);
+        assert_eq!(
+            w.source,
+            openfang_types::scheduler::ProbeSource::Command {
+                argv: vec!["gh".into(), "api".into(), "notifications".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn parse_hand_toml_without_watches_is_empty() {
+        let def = parse_hand_toml(&hand_toml_with_watches("")).unwrap();
+        assert!(def.watches.is_empty());
+    }
+
+    #[test]
+    fn parse_hand_toml_rejects_bad_watch_name() {
+        for bad in ["Bad", "-lead", "has:colon", "has space", &"a".repeat(49)] {
+            let toml_str = hand_toml_with_watches(&watch_block(bad));
+            let err = parse_hand_toml(&toml_str).unwrap_err().to_string();
+            assert!(err.contains("invalid watch name"), "{bad}: {err}");
+        }
+        let ok = hand_toml_with_watches(&watch_block(&"a".repeat(48)));
+        assert!(parse_hand_toml(&ok).is_ok());
+    }
+
+    #[test]
+    fn parse_hand_toml_rejects_duplicate_watch_name() {
+        let toml_str =
+            hand_toml_with_watches(&format!("{}{}", watch_block("dup"), watch_block("dup")));
+        let err = parse_hand_toml(&toml_str).unwrap_err().to_string();
+        assert!(err.contains("duplicate watch name"), "{err}");
+    }
+
+    #[test]
+    fn parse_hand_toml_rejects_bad_watch_interval_and_env() {
+        let short =
+            hand_toml_with_watches(&watch_block("w").replace("every_secs = 60", "every_secs = 59"));
+        let err = parse_hand_toml(&short).unwrap_err().to_string();
+        assert!(err.contains("every_secs"), "{err}");
+
+        let bad_env = hand_toml_with_watches(
+            &watch_block("w").replace("every_secs = 60", "every_secs = 60\nenv = [\"lower=X\"]"),
+        );
+        let err = parse_hand_toml(&bad_env).unwrap_err().to_string();
+        assert!(err.contains("invalid probe env entry"), "{err}");
     }
 
     fn hand_toml_with_skills_line(skills_line: &str) -> String {

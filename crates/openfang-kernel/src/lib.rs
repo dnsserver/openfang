@@ -18,6 +18,7 @@ pub mod heartbeat;
 pub mod kernel;
 pub mod metering;
 pub mod pairing;
+pub mod probe;
 pub mod registry;
 pub mod scheduler;
 pub mod supervisor;

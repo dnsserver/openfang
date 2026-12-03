@@ -13,12 +13,16 @@ use openfang_types::agent::AgentId;
 use openfang_types::error::{OpenFangError, OpenFangResult};
 use openfang_types::scheduler::{CronJob, CronJobId, CronSchedule};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{debug, info, warn};
 
 /// Maximum consecutive errors before a job is auto-disabled.
 const MAX_CONSECUTIVE_ERRORS: u32 = 5;
+
+/// Maximum number of probe item ids remembered per job (oldest dropped first).
+pub const MAX_PROBE_SEEN: usize = 2000;
 
 /// Error returned by [`CronScheduler::try_claim_for_run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +52,19 @@ pub struct JobMeta {
     pub last_status: Option<String>,
     /// Number of consecutive failed executions.
     pub consecutive_errors: u32,
+    /// Probe jobs: item ids already seen, newest last, capped at
+    /// [`MAX_PROBE_SEEN`].
+    #[serde(default)]
+    pub probe_seen: Vec<String>,
+    /// Probe jobs: whether the first successful run has recorded its ids.
+    #[serde(default)]
+    pub probe_seeded: bool,
+    /// Probe jobs: the job was created by the kernel (e.g. from a HAND.toml
+    /// watch), so its own `env` entries are trusted even when they are not in
+    /// the owning agent's allowed env. Never set for agent- or API-created
+    /// jobs; set only through [`CronScheduler::set_probe_env_trusted`].
+    #[serde(default)]
+    pub probe_env_trusted: bool,
 }
 
 impl JobMeta {
@@ -58,8 +75,47 @@ impl JobMeta {
             one_shot,
             last_status: None,
             consecutive_errors: 0,
+            probe_seen: Vec::new(),
+            probe_seeded: false,
+            probe_env_trusted: false,
         }
     }
+
+    /// Append probe item ids not already seen, drop the oldest beyond
+    /// [`MAX_PROBE_SEEN`], and set `probe_seeded`.
+    pub fn record_probe_items(&mut self, new_ids: &[String], seeded: bool) {
+        let mut known: HashSet<String> = self.probe_seen.iter().cloned().collect();
+        for id in new_ids {
+            if known.insert(id.clone()) {
+                self.probe_seen.push(id.clone());
+            }
+        }
+        let excess = self.probe_seen.len().saturating_sub(MAX_PROBE_SEEN);
+        self.probe_seen.drain(..excess);
+        self.probe_seeded = seeded;
+    }
+}
+
+/// Merge the `probe_seen` lists of duplicate jobs into one list for the kept
+/// job, oldest first: the duplicates' ids in order, then the kept job's own
+/// ids last (newest). An id present in several lists keeps its newest
+/// position. Capped at [`MAX_PROBE_SEEN`], so the oldest ids (from the
+/// duplicates) are dropped first.
+pub fn merge_probe_seen(duplicates: &[Vec<String>], kept: &[String]) -> Vec<String> {
+    let all: Vec<&String> = duplicates.iter().flatten().chain(kept).collect();
+    let mut known: HashSet<&String> = HashSet::new();
+    let mut merged: Vec<String> = Vec::new();
+    // Walk newest to oldest so the newest occurrence of each id wins.
+    for id in all.into_iter().rev() {
+        if merged.len() == MAX_PROBE_SEEN {
+            break;
+        }
+        if known.insert(id) {
+            merged.push(id.clone());
+        }
+    }
+    merged.reverse();
+    merged
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +439,44 @@ impl CronScheduler {
         };
         if should_remove {
             self.jobs.remove(&id);
+        }
+    }
+
+    /// Probe state for a job: `(seen ids, seeded)`. `None` if the job does
+    /// not exist.
+    pub fn probe_state(&self, id: CronJobId) -> Option<(Vec<String>, bool)> {
+        self.jobs
+            .get(&id)
+            .map(|meta| (meta.probe_seen.clone(), meta.probe_seeded))
+    }
+
+    /// Record probe item ids for a job (see [`JobMeta::record_probe_items`]).
+    /// Does not touch run status; the caller records success or failure.
+    pub fn record_probe_items(&self, id: CronJobId, new_ids: &[String], seeded: bool) {
+        if let Some(mut meta) = self.jobs.get_mut(&id) {
+            meta.record_probe_items(new_ids, seeded);
+        }
+    }
+
+    /// Mark a probe job as kernel-created so its own `env` entries are
+    /// trusted (see [`JobMeta::probe_env_trusted`]). Only kernel code (the
+    /// HAND.toml watch path) may call this.
+    pub fn set_probe_env_trusted(&self, id: CronJobId, trusted: bool) {
+        if let Some(mut meta) = self.jobs.get_mut(&id) {
+            meta.probe_env_trusted = trusted;
+        }
+    }
+
+    /// Record a probe run that found nothing new (or only seeded).
+    ///
+    /// Counts as a success: updates `last_run` and `last_status`, resets
+    /// consecutive errors. Unlike [`record_success`], it never removes a
+    /// one-shot job.
+    pub fn record_probe_noop(&self, id: CronJobId) {
+        if let Some(mut meta) = self.jobs.get_mut(&id) {
+            meta.job.last_run = Some(Utc::now());
+            meta.last_status = Some("ok".to_string());
+            meta.consecutive_errors = 0;
         }
     }
 
@@ -1341,5 +1435,103 @@ mod tests {
             after > Utc::now(),
             "try_claim should advance next_run past now for overdue jobs"
         );
+    }
+
+    // -- probe state ---------------------------------------------------------
+
+    #[test]
+    fn test_probe_seen_capped_drops_oldest() {
+        let mut meta = JobMeta::new(make_job(AgentId::new()), false);
+        let first: Vec<String> = (0..1500).map(|i| format!("a{i}")).collect();
+        meta.record_probe_items(&first, true);
+        let second: Vec<String> = (0..1000).map(|i| format!("b{i}")).collect();
+        meta.record_probe_items(&second, true);
+
+        assert_eq!(meta.probe_seen.len(), MAX_PROBE_SEEN);
+        assert_eq!(meta.probe_seen.first().map(String::as_str), Some("a500"));
+        assert_eq!(meta.probe_seen.last().map(String::as_str), Some("b999"));
+        assert!(meta.probe_seeded);
+    }
+
+    #[test]
+    fn test_merge_probe_seen_kept_ids_newest_and_cap_drops_duplicates_first() {
+        let kept: Vec<String> = (0..1500).map(|i| format!("k{i}")).collect();
+        let dup: Vec<String> = (0..1000)
+            .map(|i| format!("d{i}"))
+            .chain(["k0".to_string()])
+            .collect();
+        let merged = merge_probe_seen(&[dup], &kept);
+
+        assert_eq!(merged.len(), MAX_PROBE_SEEN);
+        // The oldest 500 duplicate ids are dropped; the kept job's ids are
+        // all present, newest, in their own order.
+        assert_eq!(merged.first().map(String::as_str), Some("d500"));
+        assert_eq!(&merged[500..], kept.as_slice());
+
+        let small = merge_probe_seen(
+            &[vec!["a".to_string(), "b".to_string()]],
+            &["b".to_string(), "c".to_string()],
+        );
+        assert_eq!(small, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_probe_record_items_via_scheduler() {
+        let (sched, _tmp) = make_scheduler(100);
+        let id = sched.add_job(make_job(AgentId::new()), false).unwrap();
+        assert_eq!(sched.probe_state(id), Some((Vec::new(), false)));
+
+        sched.record_probe_items(id, &["x".to_string(), "y".to_string()], true);
+        sched.record_probe_items(id, &["y".to_string(), "z".to_string()], true);
+        let (seen, seeded) = sched.probe_state(id).unwrap();
+        assert_eq!(seen, vec!["x", "y", "z"]);
+        assert!(seeded);
+    }
+
+    #[test]
+    fn test_job_meta_without_probe_fields_loads() {
+        let job = make_job(AgentId::new());
+        let mut value = serde_json::to_value(JobMeta::new(job, false)).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("probe_seen");
+        obj.remove("probe_seeded");
+        obj.remove("probe_env_trusted");
+        let old = serde_json::to_string(&value).unwrap();
+        assert!(!old.contains("probe_"));
+
+        let meta: JobMeta = serde_json::from_str(&old).unwrap();
+        assert!(meta.probe_seen.is_empty());
+        assert!(!meta.probe_seeded);
+        assert!(!meta.probe_env_trusted);
+    }
+
+    #[test]
+    fn test_probe_state_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = {
+            let sched = CronScheduler::new(tmp.path(), 100);
+            let id = sched.add_job(make_job(AgentId::new()), false).unwrap();
+            sched.record_probe_items(id, &["n1".to_string()], true);
+            sched.persist().unwrap();
+            id
+        };
+        let sched = CronScheduler::new(tmp.path(), 100);
+        sched.load().unwrap();
+        assert_eq!(sched.probe_state(id), Some((vec!["n1".to_string()], true)));
+    }
+
+    #[test]
+    fn test_record_probe_noop_resets_errors() {
+        let (sched, _tmp) = make_scheduler(100);
+        let id = sched.add_job(make_job(AgentId::new()), true).unwrap();
+        sched.record_failure(id, "boom");
+        sched.record_failure(id, "boom");
+        assert_eq!(sched.get_meta(id).unwrap().consecutive_errors, 2);
+
+        sched.record_probe_noop(id);
+        let meta = sched.get_meta(id).expect("noop must not remove the job");
+        assert_eq!(meta.consecutive_errors, 0);
+        assert_eq!(meta.last_status.as_deref(), Some("ok"));
+        assert!(meta.job.last_run.is_some());
     }
 }

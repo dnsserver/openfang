@@ -459,23 +459,76 @@ mod tests {
                 .any(|r| r.key == "GH_TOKEN" && r.check_value == "GH_TOKEN"),
             "must require GH_TOKEN"
         );
+        assert!(
+            def.requires.iter().any(|r| {
+                r.key == "GH_NOTIFY_TOKEN"
+                    && r.check_value == "GH_NOTIFY_TOKEN"
+                    && matches!(r.requirement_type, crate::RequirementType::ApiKey)
+            }),
+            "must require GH_NOTIFY_TOKEN"
+        );
+
+        // Watches: checked on the raw TOML so the test does not depend on
+        // the HandDefinition struct.
+        let raw: toml::Value = toml::from_str(toml_content).unwrap();
+        let watches = raw
+            .get("watches")
+            .and_then(|w| w.as_array())
+            .expect("must declare [[watches]]");
+        assert_eq!(watches.len(), 1, "must have exactly one watch");
+        let watch = &watches[0];
+        assert_eq!(watch["name"].as_str(), Some("github-notifications"));
+        assert_eq!(watch["every_secs"].as_integer(), Some(60));
+        assert_eq!(watch["fresh_session"].as_bool(), Some(true));
+        assert_eq!(watch["wake_on_first"].as_bool(), Some(false));
+        let env: Vec<&str> = watch["env"]
+            .as_array()
+            .expect("watch must have env")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(env, vec!["GH_TOKEN=GH_NOTIFY_TOKEN"]);
+        assert!(watch["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("{{items}}")));
+        let source = &watch["source"];
+        assert_eq!(source["type"].as_str(), Some("command"));
+        let argv: Vec<&str> = source["argv"]
+            .as_array()
+            .expect("command source must have argv")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(argv.len(), 5);
+        assert_eq!(argv[..4], ["gh", "api", "notifications", "--jq"]);
+        assert!(argv[4].starts_with("[.[] | select(.subject.type==\"PullRequest\""));
+        // The typed field parses the same watch.
+        assert_eq!(def.watches.len(), 1);
+        assert_eq!(def.watches[0].name, "github-notifications");
+        assert_eq!(def.watches[0].env, vec!["GH_TOKEN=GH_NOTIFY_TOKEN"]);
 
         // Settings
-        let poll = def
-            .settings
-            .iter()
-            .find(|s| s.key == "poll_interval_minutes")
-            .expect("must have poll interval setting");
-        assert_eq!(poll.setting_type, crate::HandSettingType::Select);
-        assert_eq!(poll.default, "15");
-        let opts: Vec<&str> = poll.options.iter().map(|o| o.value.as_str()).collect();
-        assert_eq!(opts, vec!["1", "5", "15", "30"]);
+        assert!(
+            !def.settings
+                .iter()
+                .any(|s| s.key == "poll_interval_minutes"),
+            "poll_interval_minutes was replaced by the notifications probe"
+        );
         let repo = def
             .settings
             .iter()
             .find(|s| s.key == "repo_filter")
             .expect("must have repo filter setting");
         assert_eq!(repo.setting_type, crate::HandSettingType::Text);
+        let max_age = def
+            .settings
+            .iter()
+            .find(|s| s.key == "max_trigger_age_hours")
+            .expect("must have max trigger age setting");
+        assert_eq!(max_age.setting_type, crate::HandSettingType::Select);
+        assert_eq!(max_age.default, "24");
+        let opts: Vec<&str> = max_age.options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(opts, vec!["0", "6", "12", "24", "48", "72", "168"]);
 
         // Tools
         for tool in [
