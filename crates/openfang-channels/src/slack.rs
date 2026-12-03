@@ -3,6 +3,9 @@
 //! Uses Slack Socket Mode WebSocket (app token) for receiving events and the
 //! Web API (bot token) for sending responses. No external Slack crate.
 
+use crate::slack_api::{parse_auth_test, resolve_display_name, SlackApiError};
+use crate::slack_normalize::{conversation_kind, message_thread_ts, message_ts, ts_to_datetime};
+use crate::slack_socket::{run_socket_mode, SocketEvent};
 use crate::types::{
     split_message, ChannelAdapter, ChannelContent, ChannelMessage, ChannelType, ChannelUser,
     HomeTabSnapshot,
@@ -10,51 +13,18 @@ use crate::types::{
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
-use futures::{SinkExt, Stream, StreamExt};
+use futures::Stream;
+use openfang_types::slack_archive::ConversationKind;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, RwLock};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 const SLACK_API_BASE: &str = "https://slack.com/api";
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const SLACK_MSG_LIMIT: usize = 3000;
-/// TTL for envelope_id dedup entries. Well above the typical Slack
-/// connection-rotation overlap window (< 10s).
-const ENVELOPE_TTL: Duration = Duration::from_secs(60);
-/// Soft cap on the dedup cache size. When exceeded we GC expired entries.
-/// Recent envelope IDs are not reused by Slack, so 10k is more than enough.
-const ENVELOPE_CACHE_CAP: usize = 10_000;
-
-/// Returns true if `envelope_id` was already seen within `ENVELOPE_TTL`.
-/// On first sight, records the timestamp and returns false. Performs
-/// opportunistic GC of expired entries when the cache grows large.
-///
-/// Slack Socket Mode delivers the same event to multiple active WebSocket
-/// connections during connection rotation. Apps must dedupe on `envelope_id`
-/// to avoid double-processing.
-fn is_duplicate_envelope(cache: &DashMap<String, Instant>, envelope_id: &str) -> bool {
-    if envelope_id.is_empty() {
-        return false;
-    }
-
-    // Opportunistic GC: bound growth without per-call work.
-    if cache.len() > ENVELOPE_CACHE_CAP {
-        cache.retain(|_, ts| ts.elapsed() < ENVELOPE_TTL);
-    }
-
-    if let Some(prev) = cache.get(envelope_id) {
-        if prev.elapsed() < ENVELOPE_TTL {
-            return true;
-        }
-    }
-    cache.insert(envelope_id.to_string(), Instant::now());
-    false
-}
 
 /// Shared bot access token + refresh token pair. Zeroized on drop and
 /// rotated in place when Slack's token-rotation refresh succeeds.
@@ -86,9 +56,6 @@ pub struct SlackAdapter {
     auto_thread_reply: bool,
     /// Whether to unfurl (expand previews for) links in posted messages.
     unfurl_links: bool,
-    /// Recently-seen envelope_ids. Slack Socket Mode redelivers the same event
-    /// across rotated WebSocket connections; this prevents double-processing.
-    seen_envelopes: Arc<DashMap<String, Instant>>,
     /// Slack user ID -> resolved display name, so `users.info` is called at
     /// most once per user per process lifetime rather than on every message.
     user_name_cache: Arc<DashMap<String, String>>,
@@ -154,7 +121,6 @@ impl SlackAdapter {
             thread_ttl: Duration::from_secs(thread_ttl_hours * 3600),
             auto_thread_reply,
             unfurl_links,
-            seen_envelopes: Arc::new(DashMap::new()),
             user_name_cache: Arc::new(DashMap::new()),
         }
     }
@@ -231,17 +197,20 @@ impl SlackAdapter {
                 .json()
                 .await?;
 
-            if resp["ok"].as_bool() == Some(true) {
-                let user_id = resp["user_id"].as_str().unwrap_or("unknown").to_string();
-                return Ok(user_id);
+            match parse_auth_test(&resp) {
+                Ok(_) => return Ok(resp["user_id"].as_str().unwrap_or("unknown").to_string()),
+                Err(SlackApiError::Api { code, .. }) => {
+                    if attempt == 0
+                        && code == "token_expired"
+                        && self.try_refresh_bot_token().await.is_ok()
+                    {
+                        token = self.current_bot_token().await;
+                        continue;
+                    }
+                    return Err(format!("Slack auth.test failed: {code}").into());
+                }
+                Err(e) => return Err(e.into()),
             }
-
-            let err = resp["error"].as_str().unwrap_or("unknown error");
-            if attempt == 0 && err == "token_expired" && self.try_refresh_bot_token().await.is_ok() {
-                token = self.current_bot_token().await;
-                continue;
-            }
-            return Err(format!("Slack auth.test failed: {err}").into());
         }
         unreachable!()
     }
@@ -316,16 +285,14 @@ impl ChannelAdapter for SlackAdapter {
 
         let (tx, rx) = mpsc::channel::<ChannelMessage>(256);
 
-        let app_token = self.app_token.clone();
+        let app_token = self.app_token.as_str().to_string();
         let bot_user_id = self.bot_user_id.clone();
         let bot_tokens = self.bot_tokens.clone();
         let user_name_cache = self.user_name_cache.clone();
         let allowed_channels = self.allowed_channels.clone();
         let client = self.client.clone();
-        let mut shutdown = self.shutdown_rx.clone();
         let active_threads = self.active_threads.clone();
         let auto_thread_reply = self.auto_thread_reply;
-        let seen_envelopes = self.seen_envelopes.clone();
 
         // Spawn periodic cleanup of expired thread entries.
         {
@@ -349,220 +316,113 @@ impl ChannelAdapter for SlackAdapter {
             });
         }
 
+        let (sock_tx, mut sock_rx) = mpsc::channel::<SocketEvent>(256);
+        tokio::spawn(run_socket_mode(
+            client.clone(),
+            app_token,
+            SLACK_API_BASE.to_string(),
+            sock_tx,
+            self.shutdown_rx.clone(),
+        ));
+
+        // Turn `events_api` envelopes into ChannelMessages. Ends when the
+        // socket loop stops; returning early (agent side gone) drops
+        // `sock_rx`, which stops the socket loop.
         tokio::spawn(async move {
-            let mut backoff = INITIAL_BACKOFF;
+            while let Some(socket_event) = sock_rx.recv().await {
+                let payload = match socket_event {
+                    SocketEvent::Envelope {
+                        envelope_type,
+                        payload,
+                    } if envelope_type == "events_api" => payload,
+                    _ => continue,
+                };
 
-            loop {
-                if *shutdown.borrow() {
-                    break;
+                // Extract the event
+                let event = &payload["payload"]["event"];
+
+                // Slack fires this whenever a user opens (or
+                // returns to) the app's Home tab. Until an app
+                // calls views.publish at least once for a given
+                // user, Slack shows a static "This is still a
+                // work in progress" placeholder — so we publish
+                // fresh content on every open.
+                //
+                // The actual publish needs kernel-derived stats
+                // (agent count, usage, etc.), which this raw
+                // Socket Mode loop has no access to — so it's
+                // forwarded as a sentinel `ChannelMessage` that
+                // `dispatch_message` intercepts before normal
+                // routing, where `ChannelBridgeHandle` is
+                // available.
+                if event["type"].as_str() == Some("app_home_opened")
+                    && event["tab"].as_str() == Some("home")
+                {
+                    if let Some(user_id) = event["user"].as_str() {
+                        let msg = ChannelMessage {
+                            channel: ChannelType::Slack,
+                            platform_message_id: format!("home-{user_id}"),
+                            sender: ChannelUser {
+                                platform_id: user_id.to_string(),
+                                display_name: user_id.to_string(),
+                                openfang_user: None,
+                            },
+                            content: ChannelContent::Command {
+                                name: crate::bridge::HOME_VIEW_REQUEST_COMMAND
+                                    .to_string(),
+                                args: vec![],
+                            },
+                            target_agent: None,
+                            timestamp: Utc::now(),
+                            is_group: false,
+                            thread_id: None,
+                            metadata: HashMap::new(),
+                        };
+                        if tx.send(msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    continue;
                 }
 
-                // Get a fresh WebSocket URL
-                let ws_url_result = get_socket_mode_url(&client, &app_token)
-                    .await
-                    .map_err(|e| e.to_string());
-                let ws_url = match ws_url_result {
-                    Ok(url) => url,
-                    Err(err_msg) => {
-                        warn!("Slack: failed to get WebSocket URL: {err_msg}, retrying in {backoff:?}");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                };
-
-                info!("Connecting to Slack Socket Mode...");
-
-                let ws_result = tokio_tungstenite::connect_async(&ws_url).await;
-                let ws_stream = match ws_result {
-                    Ok((stream, _)) => stream,
-                    Err(e) => {
-                        warn!("Slack WebSocket connection failed: {e}, retrying in {backoff:?}");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                };
-
-                backoff = INITIAL_BACKOFF;
-                info!("Slack Socket Mode connected");
-
-                let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-                let should_reconnect = 'inner: loop {
-                    let msg = tokio::select! {
-                        msg = ws_rx.next() => msg,
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                let _ = ws_tx.close().await;
-                                return;
-                            }
-                            continue;
-                        }
-                    };
-
-                    let msg = match msg {
-                        Some(Ok(m)) => m,
-                        Some(Err(e)) => {
-                            warn!("Slack WebSocket error: {e}");
-                            break 'inner true;
-                        }
-                        None => {
-                            info!("Slack WebSocket closed");
-                            break 'inner true;
-                        }
-                    };
-
-                    let text = match msg {
-                        tokio_tungstenite::tungstenite::Message::Text(t) => t,
-                        tokio_tungstenite::tungstenite::Message::Close(_) => {
-                            info!("Slack Socket Mode closed by server");
-                            break 'inner true;
-                        }
-                        _ => continue,
-                    };
-
-                    let payload: serde_json::Value = match serde_json::from_str(&text) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            warn!("Slack: failed to parse message: {e}");
-                            continue;
-                        }
-                    };
-
-                    let envelope_type = payload["type"].as_str().unwrap_or("");
-
-                    match envelope_type {
-                        "hello" => {
-                            debug!("Slack Socket Mode hello received");
-                        }
-
-                        "events_api" => {
-                            // Acknowledge the envelope
-                            let envelope_id = payload["envelope_id"].as_str().unwrap_or("");
-                            if !envelope_id.is_empty() {
-                                let ack = serde_json::json!({ "envelope_id": envelope_id });
-                                if let Err(e) = ws_tx
-                                    .send(tokio_tungstenite::tungstenite::Message::Text(
-                                        serde_json::to_string(&ack).unwrap(),
-                                    ))
-                                    .await
-                                {
-                                    error!("Slack: failed to send ack: {e}");
-                                    break 'inner true;
-                                }
-                            }
-
-                            // Dedup: Slack redelivers the same event on the new
-                            // connection during the rotation overlap. Ack on
-                            // both, but only forward to the agent once.
-                            if is_duplicate_envelope(&seen_envelopes, envelope_id) {
-                                debug!("Slack: skipping duplicate envelope_id {envelope_id}");
-                                continue;
-                            }
-
-                            // Extract the event
-                            let event = &payload["payload"]["event"];
-
-                            // Slack fires this whenever a user opens (or
-                            // returns to) the app's Home tab. Until an app
-                            // calls views.publish at least once for a given
-                            // user, Slack shows a static "This is still a
-                            // work in progress" placeholder — so we publish
-                            // fresh content on every open.
-                            //
-                            // The actual publish needs kernel-derived stats
-                            // (agent count, usage, etc.), which this raw
-                            // Socket Mode loop has no access to — so it's
-                            // forwarded as a sentinel `ChannelMessage` that
-                            // `dispatch_message` intercepts before normal
-                            // routing, where `ChannelBridgeHandle` is
-                            // available.
-                            if event["type"].as_str() == Some("app_home_opened")
-                                && event["tab"].as_str() == Some("home")
-                            {
-                                if let Some(user_id) = event["user"].as_str() {
-                                    let msg = ChannelMessage {
-                                        channel: ChannelType::Slack,
-                                        platform_message_id: format!("home-{user_id}"),
-                                        sender: ChannelUser {
-                                            platform_id: user_id.to_string(),
-                                            display_name: user_id.to_string(),
-                                            openfang_user: None,
-                                        },
-                                        content: ChannelContent::Command {
-                                            name: crate::bridge::HOME_VIEW_REQUEST_COMMAND
-                                                .to_string(),
-                                            args: vec![],
-                                        },
-                                        target_agent: None,
-                                        timestamp: Utc::now(),
-                                        is_group: false,
-                                        thread_id: None,
-                                        metadata: HashMap::new(),
-                                    };
-                                    if tx.send(msg).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                continue;
-                            }
-
-                            if let Some(mut msg) = parse_slack_event(
-                                event,
-                                &bot_user_id,
-                                &allowed_channels,
-                                &active_threads,
-                                auto_thread_reply,
+                if let Some(mut msg) = parse_slack_event(
+                    event,
+                    &bot_user_id,
+                    &allowed_channels,
+                    &active_threads,
+                    auto_thread_reply,
+                )
+                .await
+                {
+                    // parse_slack_event sets display_name to the raw Slack
+                    // user ID (it has no network access); resolve it to an
+                    // actual name here so the agent doesn't see every
+                    // sender as an opaque "U0123456" — and, in a shared
+                    // context, doesn't have to guess who's who.
+                    if let Some(user_id) =
+                        msg.metadata.get("sender_user_id").and_then(|v| v.as_str())
+                    {
+                        let token = bot_tokens.read().await.0.as_str().to_string();
+                        msg.sender.display_name =
+                            resolve_display_name(
+                                &client,
+                                SLACK_API_BASE,
+                                &token,
+                                &user_name_cache,
+                                user_id,
                             )
-                            .await
-                            {
-                                // parse_slack_event sets display_name to the raw Slack
-                                // user ID (it has no network access); resolve it to an
-                                // actual name here so the agent doesn't see every
-                                // sender as an opaque "U0123456" — and, in a shared
-                                // context, doesn't have to guess who's who.
-                                if let Some(user_id) =
-                                    msg.metadata.get("sender_user_id").and_then(|v| v.as_str())
-                                {
-                                    let token = bot_tokens.read().await.0.as_str().to_string();
-                                    msg.sender.display_name =
-                                        resolve_display_name(&client, &token, &user_name_cache, user_id)
-                                            .await;
-                                }
-
-                                debug!(
-                                    "Slack message from {}: {:?}",
-                                    msg.sender.display_name, msg.content
-                                );
-                                if tx.send(msg).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-
-                        "disconnect" => {
-                            let reason = payload["reason"].as_str().unwrap_or("unknown");
-                            info!("Slack disconnect request: {reason}");
-                            break 'inner true;
-                        }
-
-                        _ => {
-                            debug!("Slack envelope type: {envelope_type}");
-                        }
+                                .await;
                     }
-                };
 
-                if !should_reconnect || *shutdown.borrow() {
-                    break;
+                    debug!(
+                        "Slack message from {}: {:?}",
+                        msg.sender.display_name, msg.content
+                    );
+                    if tx.send(msg).await.is_err() {
+                        return;
+                    }
                 }
-
-                warn!("Slack: reconnecting in {backoff:?}");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
             }
-
-            info!("Slack Socket Mode loop stopped");
         });
 
         let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -622,31 +482,6 @@ impl ChannelAdapter for SlackAdapter {
             .await
             .map_err(|e| e.into())
     }
-}
-
-/// Helper to get Socket Mode WebSocket URL.
-async fn get_socket_mode_url(
-    client: &reqwest::Client,
-    app_token: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let resp: serde_json::Value = client
-        .post(format!("{SLACK_API_BASE}/apps.connections.open"))
-        .header("Authorization", format!("Bearer {app_token}"))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    if resp["ok"].as_bool() != Some(true) {
-        let err = resp["error"].as_str().unwrap_or("unknown error");
-        return Err(format!("Slack apps.connections.open failed: {err}").into());
-    }
-
-    resp["url"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| "Missing 'url' in connections.open response".into())
 }
 
 /// Format a second count as "Xh Ym" (or "Ym" under an hour).
@@ -728,75 +563,6 @@ fn build_home_tab_blocks(stats: &HomeTabSnapshot) -> Vec<serde_json::Value> {
     ]
 }
 
-/// Resolve a Slack user ID to a human display name via `users.info`.
-///
-/// Falls back to the raw ID on any failure (missing `users:read` scope,
-/// network error, deactivated/deleted user) so a lookup failure never blocks
-/// message delivery — it just means the agent sees "U0123456" instead of a
-/// name for that message, same as before this existed.
-///
-/// A Slack profile's `display_name` is often an empty string (many users
-/// never set one), so this falls back to `real_name`, then the bot-facing
-/// `name`, before giving up and returning the raw ID.
-async fn resolve_display_name(
-    client: &reqwest::Client,
-    bot_token: &str,
-    cache: &DashMap<String, String>,
-    user_id: &str,
-) -> String {
-    if let Some(name) = cache.get(user_id) {
-        return name.clone();
-    }
-
-    let resp = match client
-        .get(format!("{SLACK_API_BASE}/users.info"))
-        .header("Authorization", format!("Bearer {bot_token}"))
-        .query(&[("user", user_id)])
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Slack users.info request failed for {user_id}: {e}");
-            return user_id.to_string();
-        }
-    };
-
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("Slack users.info response parse error for {user_id}: {e}");
-            return user_id.to_string();
-        }
-    };
-
-    if body["ok"].as_bool() != Some(true) {
-        warn!(
-            "Slack users.info failed for {user_id}: {}",
-            body["error"].as_str().unwrap_or("unknown error")
-        );
-        return user_id.to_string();
-    }
-
-    let name = extract_display_name(&body, user_id);
-    cache.insert(user_id.to_string(), name.clone());
-    name
-}
-
-/// Pick a display name out of a `users.info` response body, falling back
-/// through `profile.display_name` -> `real_name` -> `name` -> the raw ID.
-/// Pulled out of `resolve_display_name` so the fallback chain is testable
-/// without a network call.
-fn extract_display_name(body: &serde_json::Value, user_id: &str) -> String {
-    body["user"]["profile"]["display_name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| body["user"]["real_name"].as_str())
-        .or_else(|| body["user"]["name"].as_str())
-        .unwrap_or(user_id)
-        .to_string()
-}
-
 /// Publish the App Home "Home" tab for `user_id` via `views.publish`.
 ///
 /// Slack shows a static "This is still a work in progress" placeholder in
@@ -848,16 +614,13 @@ async fn parse_slack_event(
 
     // Handle message_changed subtype: extract inner message
     let subtype = event["subtype"].as_str();
-    let (msg_data, is_edit) = match subtype {
+    let msg_data = match subtype {
         Some("message_changed") => {
             // Edited messages have the new content in event.message
-            match event.get("message") {
-                Some(inner) => (inner, true),
-                None => return None,
-            }
+            event.get("message")?
         }
         Some(_) => return None, // Skip other subtypes (joins, leaves, etc.)
-        None => (event, false),
+        None => event,
     };
 
     // Filter out bot's own messages
@@ -885,21 +648,12 @@ async fn parse_slack_event(
         return None;
     }
 
-    let ts = if is_edit {
-        msg_data["ts"]
-            .as_str()
-            .unwrap_or(event["ts"].as_str().unwrap_or("0"))
-    } else {
-        event["ts"].as_str().unwrap_or("0")
-    };
+    // For edits `msg_data` is the inner message (its ts wins over the event's);
+    // otherwise `msg_data` is the event itself.
+    let ts = message_ts(msg_data, event).unwrap_or("0");
 
     // Parse timestamp (Slack uses epoch.microseconds format)
-    let timestamp = ts
-        .split('.')
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
-        .unwrap_or_else(chrono::Utc::now);
+    let timestamp = ts_to_datetime(ts);
 
     // Parse commands (messages starting with /)
     let content = if text.starts_with('/') {
@@ -920,9 +674,7 @@ async fn parse_slack_event(
 
     // Extract thread_id: threaded replies have `thread_ts`, top-level messages
     // use their own `ts` so the reply will start a thread under the original.
-    let thread_id = msg_data["thread_ts"]
-        .as_str()
-        .or_else(|| event["thread_ts"].as_str())
+    let thread_id = message_thread_ts(msg_data, event)
         .map(|s| s.to_string())
         .or_else(|| Some(ts.to_string()));
 
@@ -936,9 +688,7 @@ async fn parse_slack_event(
     }
 
     // Determine the real thread_ts from the event (None for top-level messages).
-    let real_thread_ts = msg_data["thread_ts"]
-        .as_str()
-        .or_else(|| event["thread_ts"].as_str());
+    let real_thread_ts = message_thread_ts(msg_data, event);
 
     let mut explicitly_mentioned = false;
     if let Some(ref bid) = *bot_user_id.read().await {
@@ -974,10 +724,8 @@ async fn parse_slack_event(
     // Getting this wrong routes DMs through `group_policy` (which defaults
     // to mention-only) instead of `dm_policy`, silently dropping every DM
     // that doesn't @-mention the bot.
-    let is_group = match event["channel_type"].as_str() {
-        Some(ct) => ct != "im",
-        None => !channel.starts_with('D'),
-    };
+    let is_group =
+        conversation_kind(event["channel_type"].as_str(), channel) != ConversationKind::Im;
 
     Some(ChannelMessage {
         channel: ChannelType::Slack,
@@ -1266,57 +1014,6 @@ mod tests {
         assert_eq!(adapter.current_bot_token().await, "xoxb-initial");
     }
 
-    #[test]
-    fn test_extract_display_name_prefers_profile_display_name() {
-        let body = serde_json::json!({
-            "user": {
-                "profile": { "display_name": "denis" },
-                "real_name": "Denis Babani",
-                "name": "denis.babani"
-            }
-        });
-        assert_eq!(extract_display_name(&body, "U123"), "denis");
-    }
-
-    #[test]
-    fn test_extract_display_name_falls_back_to_real_name_when_display_name_empty() {
-        // Common case: most Slack users never set a custom display name,
-        // so profile.display_name is present but an empty string, not absent.
-        let body = serde_json::json!({
-            "user": {
-                "profile": { "display_name": "" },
-                "real_name": "Denis Babani",
-                "name": "denis.babani"
-            }
-        });
-        assert_eq!(extract_display_name(&body, "U123"), "Denis Babani");
-    }
-
-    #[test]
-    fn test_extract_display_name_falls_back_to_name_when_real_name_missing() {
-        let body = serde_json::json!({
-            "user": { "profile": {}, "name": "denis.babani" }
-        });
-        assert_eq!(extract_display_name(&body, "U123"), "denis.babani");
-    }
-
-    #[test]
-    fn test_extract_display_name_falls_back_to_raw_id_when_all_missing() {
-        let body = serde_json::json!({ "user": {} });
-        assert_eq!(extract_display_name(&body, "U123"), "U123");
-    }
-
-    #[tokio::test]
-    async fn test_resolve_display_name_cache_hit_skips_network() {
-        // A bogus base URL would fail immediately if this ever tried to hit
-        // the network — the cache hit must return before that's possible.
-        let cache = DashMap::new();
-        cache.insert("U123".to_string(), "Denis Babani".to_string());
-        let client = reqwest::Client::new();
-        let name = resolve_display_name(&client, "xoxb-fake", &cache, "U123").await;
-        assert_eq!(name, "Denis Babani");
-    }
-
     fn sample_home_tab_stats() -> HomeTabSnapshot {
         HomeTabSnapshot {
             agents_total: 3,
@@ -1418,59 +1115,5 @@ mod tests {
             false,
         );
         assert!(!adapter.unfurl_links);
-    }
-
-    #[test]
-    fn test_envelope_dedup_skips_second_delivery() {
-        // Simulates Slack redelivering the same event across a connection
-        // rotation: the envelope is acked on both connections but the agent
-        // must only see it once.
-        let cache: DashMap<String, Instant> = DashMap::new();
-        let envelope_id = "8d2e1c5a-4f3b-49a1-b6e2-7c0a9f1234ab";
-
-        // First delivery on the old connection: not a duplicate, forward.
-        assert!(
-            !is_duplicate_envelope(&cache, envelope_id),
-            "first sight of envelope must not be flagged as duplicate"
-        );
-
-        // Second delivery on the new connection: duplicate, skip.
-        assert!(
-            is_duplicate_envelope(&cache, envelope_id),
-            "second sight of same envelope must be flagged as duplicate"
-        );
-
-        // Simulate the receive-loop pattern: count how many times the agent
-        // would actually be invoked across two deliveries.
-        let mut agent_invocations = 0;
-        for _delivery in 0..2 {
-            if !is_duplicate_envelope(&cache, envelope_id) {
-                agent_invocations += 1;
-            }
-        }
-        assert_eq!(
-            agent_invocations, 0,
-            "after initial double-delivery, no further invocations should occur within TTL"
-        );
-    }
-
-    #[test]
-    fn test_envelope_dedup_distinct_ids_pass_through() {
-        let cache: DashMap<String, Instant> = DashMap::new();
-        assert!(!is_duplicate_envelope(&cache, "envelope-a"));
-        assert!(!is_duplicate_envelope(&cache, "envelope-b"));
-        assert!(!is_duplicate_envelope(&cache, "envelope-c"));
-        // Each unique envelope_id should be seen exactly once.
-        assert_eq!(cache.len(), 3);
-    }
-
-    #[test]
-    fn test_envelope_dedup_empty_id_never_dedupes() {
-        // Defensive: malformed payloads with no envelope_id should not poison
-        // the cache or short-circuit forwarding.
-        let cache: DashMap<String, Instant> = DashMap::new();
-        assert!(!is_duplicate_envelope(&cache, ""));
-        assert!(!is_duplicate_envelope(&cache, ""));
-        assert_eq!(cache.len(), 0);
     }
 }
