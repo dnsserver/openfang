@@ -186,7 +186,49 @@ struct ApiErrorResponse {
 
 #[derive(Debug, Deserialize)]
 struct ApiErrorDetail {
+    /// Anthropic error type, e.g. `overloaded_error` or `api_error`.
+    #[serde(rename = "type", default)]
+    error_type: String,
     message: String,
+}
+
+/// Convert an Anthropic-style error envelope (`{"type":"error","error":{...}}`)
+/// that arrived without an error HTTP status — a 2xx body from a relay, or an
+/// SSE `error` event — into the error the non-2xx path would produce.
+fn error_from_envelope(envelope: serde_json::Value) -> LlmError {
+    match serde_json::from_value::<ApiErrorResponse>(envelope) {
+        Ok(parsed) if parsed.error.error_type == "overloaded_error" => LlmError::Overloaded {
+            retry_after_ms: 5000,
+        },
+        Ok(parsed) => LlmError::Api {
+            status: 502,
+            message: parsed.error.message,
+        },
+        Err(e) => LlmError::Parse(format!("malformed error envelope: {e}")),
+    }
+}
+
+/// Parse a 2xx Messages API body. A relay may return an error envelope with
+/// HTTP 200; that is surfaced as an error rather than a parse failure.
+fn parse_success_body(body: &str) -> Result<ApiResponse, LlmError> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| LlmError::Parse(e.to_string()))?;
+    if value.get("type").and_then(|t| t.as_str()) == Some("error") {
+        return Err(error_from_envelope(value));
+    }
+    serde_json::from_value(value).map_err(|e| LlmError::Parse(e.to_string()))
+}
+
+/// Text left over after a streaming response that produced no SSE events.
+/// A relay may answer a streaming request with a plain JSON error envelope
+/// (HTTP 200, not SSE); return the matching error if that is what it is.
+fn leftover_error_envelope(leftover: &str) -> Option<LlmError> {
+    let value: serde_json::Value = serde_json::from_str(leftover.trim()).ok()?;
+    if value.get("type").and_then(|t| t.as_str()) == Some("error") {
+        Some(error_from_envelope(value))
+    } else {
+        None
+    }
 }
 
 /// Accumulator for content blocks during streaming.
@@ -327,8 +369,7 @@ impl LlmDriver for AnthropicDriver {
                 .text()
                 .await
                 .map_err(|e| LlmError::Http(e.to_string()))?;
-            let api_response: ApiResponse =
-                serde_json::from_str(&body).map_err(|e| LlmError::Parse(e.to_string()))?;
+            let api_response = parse_success_body(&body)?;
 
             return Ok(convert_response(api_response));
         }
@@ -451,6 +492,7 @@ impl LlmDriver for AnthropicDriver {
             let mut blocks: Vec<ContentBlockAccum> = Vec::new();
             let mut stop_reason = StopReason::EndTurn;
             let mut usage = TokenUsage::default();
+            let mut saw_event = false;
 
             let mut byte_stream = resp.bytes_stream();
             while let Some(chunk_result) = byte_stream.next().await {
@@ -479,6 +521,7 @@ impl LlmDriver for AnthropicDriver {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
+                    saw_event = true;
 
                     match event_type.as_str() {
                         "message_start" => {
@@ -631,8 +674,15 @@ impl LlmDriver for AnthropicDriver {
                                 usage.output_tokens = ot;
                             }
                         }
+                        "error" => return Err(error_from_envelope(json)),
                         _ => {} // message_stop, ping, etc.
                     }
+                }
+            }
+
+            if !saw_event {
+                if let Some(err) = leftover_error_envelope(&buffer) {
+                    return Err(err);
                 }
             }
 
@@ -894,6 +944,64 @@ mod tests {
         assert!(!rejects_temperature("claude-opus-4-6"));
         assert!(!rejects_temperature("claude-sonnet-4-20250514"));
         assert!(!rejects_temperature("claude-haiku-4-5-20251001"));
+    }
+
+    #[test]
+    fn test_success_body_error_envelope_is_api_error() {
+        let body = r#"{"type":"error","error":{"type":"api_error","message":"Model provider error (502). The call reached the provider and failed; its cost is unknown. A retry is a new, charged call; restarting the relay does not help.","code":"provider_failed"},"request_id":"0b6c7c1e-0000-4000-8000-000000000000"}"#;
+        match parse_success_body(body) {
+            Err(LlmError::Api { status, message }) => {
+                assert_eq!(status, 502);
+                assert!(message.contains("Model provider error (502)"), "{message}");
+            }
+            other => panic!("expected LlmError::Api, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_success_body_overloaded_envelope_is_overloaded() {
+        let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        assert!(matches!(
+            parse_success_body(body),
+            Err(LlmError::Overloaded { .. })
+        ));
+    }
+
+    #[test]
+    fn test_success_body_normal_message_parses() {
+        let body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
+        let parsed = parse_success_body(body).expect("normal body parses");
+        assert_eq!(parsed.stop_reason, "end_turn");
+        assert_eq!(parsed.usage.output_tokens, 1);
+        assert!(matches!(
+            parsed.content.as_slice(),
+            [ResponseContentBlock::Text { text }] if text == "Hello"
+        ));
+    }
+
+    #[test]
+    fn test_stream_error_event_maps_like_envelope() {
+        let api = serde_json::json!({"type":"error","error":{"type":"api_error","message":"boom"}});
+        assert!(matches!(
+            error_from_envelope(api),
+            LlmError::Api { status: 502, ref message } if message == "boom"
+        ));
+        let overloaded = serde_json::json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}});
+        assert!(matches!(
+            error_from_envelope(overloaded),
+            LlmError::Overloaded { .. }
+        ));
+    }
+
+    #[test]
+    fn test_stream_leftover_json_error_envelope() {
+        let leftover = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Model provider error (502).\"}}\n";
+        assert!(matches!(
+            leftover_error_envelope(leftover),
+            Some(LlmError::Api { status: 502, ref message }) if message.contains("Model provider error (502)")
+        ));
+        assert!(leftover_error_envelope("").is_none());
+        assert!(leftover_error_envelope(r#"{"type":"message"}"#).is_none());
     }
 
     #[test]
