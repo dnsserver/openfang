@@ -27,7 +27,7 @@ const TEAM_URL_KEY: &str = "team_url";
 /// Columns selected for every [`MessageHit`] query, in the order read by `hit_from_row`.
 const HIT_SELECT: &str = "SELECT m.conversation_id, m.ts, m.thread_ts, m.user_id, m.text, \
      m.is_bot, m.bot_name, m.edited_ts, m.files_json, c.name, c.kind, \
-     COALESCE(NULLIF(u.display_name, ''), NULLIF(u.handle, '')) \
+     COALESCE(NULLIF(u.display_name, ''), NULLIF(u.handle, ''), NULLIF(m.bot_name, '')) \
      FROM messages m \
      LEFT JOIN conversations c ON c.id = m.conversation_id \
      LEFT JOIN users u ON u.id = m.user_id";

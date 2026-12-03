@@ -3315,7 +3315,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                         <template x-for="setting in (setupWizard.settings || [])" :key="setting.key">
                           <div class="launch-summary-row">
                             <span class="row-label" x-text="setting.label"></span>
-                            <span class="row-value" x-text="getSettingDisplayValue(setting)"></span>
+                            <span class="row-value" style="white-space:pre-wrap" x-text="getSettingDisplayValue(setting)"></span>
                           </div>
                         </template>
 
