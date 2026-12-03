@@ -7,6 +7,7 @@ use crate::config::load_config;
 use crate::error::{KernelError, KernelResult};
 use crate::event_bus::EventBus;
 use crate::metering::MeteringEngine;
+use crate::probe::ProbeDecision;
 use crate::registry::AgentRegistry;
 use crate::scheduler::AgentScheduler;
 use crate::supervisor::Supervisor;
@@ -138,6 +139,10 @@ pub struct OpenFangKernel {
     pub delivery_tracker: DeliveryTracker,
     /// Cron job scheduler.
     pub cron_scheduler: crate::cron::CronScheduler,
+    /// Last HTTP `ETag` per probe cron job (in memory only).
+    probe_etags: dashmap::DashMap<openfang_types::scheduler::CronJobId, String>,
+    /// Probe cron jobs currently running; `cron_run_job` skips them.
+    probes_in_flight: dashmap::DashSet<openfang_types::scheduler::CronJobId>,
     /// Execution approval manager.
     pub approval_manager: crate::approval::ApprovalManager,
     /// Agent bindings for multi-account routing (Mutex for runtime add/remove).
@@ -1205,6 +1210,8 @@ impl OpenFangKernel {
             effective_mcp_servers: std::sync::RwLock::new(all_mcp_servers),
             delivery_tracker: DeliveryTracker::new(),
             cron_scheduler,
+            probe_etags: dashmap::DashMap::new(),
+            probes_in_flight: dashmap::DashSet::new(),
             approval_manager,
             bindings: std::sync::Mutex::new(initial_bindings),
             broadcast: initial_broadcast,
@@ -1951,13 +1958,40 @@ impl OpenFangKernel {
         // This prevents session corruption when multiple messages arrive in quick
         // succession (e.g. rapid voice messages via Telegram). Messages for different
         // agents are not blocked — each agent has its own independent lock.
-        let lock = self
-            .agent_msg_locks
+        let _guard = self.agent_msg_lock(agent_id).lock_owned().await;
+        self.send_message_locked(
+            agent_id,
+            message,
+            kernel_handle,
+            content_blocks,
+            sender_id,
+            sender_name,
+            session_override,
+        )
+        .await
+    }
+
+    /// The per-agent message lock (see [`Self::send_message_inner`]).
+    fn agent_msg_lock(&self, agent_id: AgentId) -> Arc<tokio::sync::Mutex<()>> {
+        self.agent_msg_locks
             .entry(agent_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let _guard = lock.lock().await;
+            .clone()
+    }
 
+    /// Body of [`Self::send_message_inner`]; the caller must hold the
+    /// agent's message lock ([`Self::agent_msg_lock`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_message_locked(
+        &self,
+        agent_id: AgentId,
+        message: &str,
+        kernel_handle: Option<Arc<dyn KernelHandle>>,
+        content_blocks: Option<Vec<openfang_types::message::ContentBlock>>,
+        sender_id: Option<String>,
+        sender_name: Option<String>,
+        session_override: Option<SessionId>,
+    ) -> KernelResult<AgentLoopResult> {
         // Enforce quota before running the agent loop
         self.scheduler
             .check_quota(agent_id)
@@ -3801,6 +3835,7 @@ impl OpenFangKernel {
         // Remove cron jobs so they don't linger as orphans (#504)
         let cron_removed = self.cron_scheduler.remove_agent_jobs(agent_id);
         if cron_removed > 0 {
+            self.prune_probe_etags();
             if let Err(e) = self.cron_scheduler.persist() {
                 warn!("Failed to persist cron jobs after agent deletion: {e}");
             }
@@ -3961,13 +3996,19 @@ impl OpenFangKernel {
                 manifest.model.system_prompt, resolved.prompt_block
             );
         }
-        // Collect env vars from settings + from requires (api_key/env_var requirements)
+        // Collect env vars from settings + from requires (api_key/env_var requirements),
+        // except watch-only names: the source of every watch env entry (plain or
+        // `TARGET=SOURCE`) is passed to that probe only, never to the agent's shell.
+        let watch_only_env = watch_only_env_sources(&def.watches);
         let mut allowed_env = resolved.env_vars;
+        allowed_env.retain(|name| !watch_only_env.contains(name.as_str()));
         for req in &def.requires {
             match req.requirement_type {
                 openfang_hands::RequirementType::ApiKey
                 | openfang_hands::RequirementType::EnvVar
-                    if !req.check_value.is_empty() && !allowed_env.contains(&req.check_value) =>
+                    if !req.check_value.is_empty()
+                        && !allowed_env.contains(&req.check_value)
+                        && !watch_only_env.contains(req.check_value.as_str()) =>
                 {
                     allowed_env.push(req.check_value.clone());
                 }
@@ -4010,6 +4051,18 @@ impl OpenFangKernel {
         let saved_crons: Vec<openfang_types::scheduler::CronJob> = old_agent_id
             .map(|id| self.cron_scheduler.list_jobs(id))
             .unwrap_or_default();
+        // Probe jobs also keep their seen ids and their env trust across
+        // reactivation (sync_hand_watches merges state only from trusted jobs).
+        let saved_probe_state: std::collections::HashMap<_, _> = saved_crons
+            .iter()
+            .filter_map(|job| {
+                let meta = self.cron_scheduler.get_meta(job.id)?;
+                Some((
+                    job.id,
+                    (meta.probe_seen, meta.probe_seeded, meta.probe_env_trusted),
+                ))
+            })
+            .collect();
         if let Some(old) = existing {
             info!(agent = %old.name, id = %old.id, "Removing existing hand agent for reactivation");
             let _ = self.kill_agent(old.id);
@@ -4050,7 +4103,14 @@ impl OpenFangKernel {
                 job.agent_id = agent_id;
                 job.next_run = None;
                 job.last_run = None;
-                if self.cron_scheduler.add_job(job, false).is_ok() {
+                let probe_state = saved_probe_state.get(&job.id).cloned();
+                if let Ok(id) = self.cron_scheduler.add_job(job, false) {
+                    if let Some((seen, seeded, trusted)) = probe_state {
+                        self.cron_scheduler.record_probe_items(id, &seen, seeded);
+                        if trusted {
+                            self.cron_scheduler.set_probe_env_trusted(id, true);
+                        }
+                    }
                     restored += 1;
                 }
             }
@@ -4081,6 +4141,9 @@ impl OpenFangKernel {
             }
         }
 
+        // Upsert the probe jobs declared by the hand's [[watches]].
+        self.sync_hand_watches(&def, &instance.config, agent_id);
+
         // Link agent to instance
         self.hand_registry
             .set_agent(instance.instance_id, agent_id)
@@ -4101,6 +4164,173 @@ impl OpenFangKernel {
             .hand_registry
             .get_instance(instance.instance_id)
             .unwrap_or(instance))
+    }
+
+    /// Upsert one probe cron job per `[[watches]]` entry of a hand, owned by
+    /// `agent_id` and named `hand-watch-<hand_id>-<watch name>`.
+    ///
+    /// Each declared watch job is reset to its declared state: enabled, the
+    /// declared action and schedule, no delivery, error count cleared. Only
+    /// its probe state (`probe_seen`, `probe_seeded`) is kept; trusted
+    /// duplicates with the same name are merged into the oldest one (union of
+    /// seen ids, the kept job's ids newest). Watch jobs are marked
+    /// env-trusted. `hand-watch-<hand_id>-*` jobs of this agent whose watch is
+    /// no longer declared, or that are not env-trusted (look-alikes), are
+    /// removed without merging. A watch whose interpolated settings are
+    /// unsafe, or that fails validation, is skipped and its existing jobs are
+    /// disabled (kept with their probe state until a later sync rebuilds them).
+    fn sync_hand_watches(
+        &self,
+        def: &openfang_hands::HandDefinition,
+        config: &std::collections::HashMap<String, serde_json::Value>,
+        agent_id: AgentId,
+    ) {
+        use openfang_types::scheduler::{
+            CronAction, CronDelivery, CronJob, CronJobId, CronSchedule,
+        };
+
+        let prefix = format!("hand-watch-{}-", def.id);
+        let declared: std::collections::HashSet<String> = def
+            .watches
+            .iter()
+            .map(|w| format!("{prefix}{}", w.name))
+            .collect();
+
+        // Existing trusted watch jobs by name (duplicates included). Undeclared
+        // ones are dropped, and so is every untrusted job using a watch name:
+        // only the kernel creates watch jobs (marked trusted, a mark that
+        // activate_hand's snapshot restore and agent reassignment keep), so an
+        // untrusted one is a look-alike and its probe state is never merged.
+        let mut changed = false;
+        let mut existing: std::collections::HashMap<String, Vec<CronJob>> =
+            std::collections::HashMap::new();
+        for job in self.cron_scheduler.list_jobs(agent_id) {
+            if !job.name.starts_with(&prefix) {
+                continue;
+            }
+            let trusted = self
+                .cron_scheduler
+                .get_meta(job.id)
+                .is_some_and(|meta| meta.probe_env_trusted);
+            if trusted && declared.contains(&job.name) {
+                existing.entry(job.name.clone()).or_default().push(job);
+            } else {
+                let _ = self.cron_scheduler.remove_job(job.id);
+                self.probe_etags.remove(&job.id);
+                changed = true;
+            }
+        }
+        // Keep the oldest job of each name (deterministic, not map order).
+        for jobs in existing.values_mut() {
+            jobs.sort_by_key(|j| (j.created_at, j.id.to_string()));
+        }
+
+        let settings = resolved_setting_values(&def.settings, config);
+        for watch in &def.watches {
+            let name = format!("{prefix}{}", watch.name);
+            let olds = existing.get(&name).cloned().unwrap_or_default();
+            // A watch that cannot be rebuilt must not keep running with its
+            // old definition: disable its jobs, keeping them and their probe
+            // state for when the setting is fixed and the hand reactivated.
+            let disable_olds = |reason: &str| {
+                for old in &olds {
+                    let _ = self.cron_scheduler.set_enabled(old.id, false);
+                }
+                if !olds.is_empty() {
+                    warn!(hand = %def.id, watch = %watch.name, "Hand watch job disabled: {reason}");
+                }
+                !olds.is_empty()
+            };
+            let source = match interpolate_probe_source(&watch.source, &settings) {
+                Ok(source) => source,
+                Err(key) => {
+                    // Name the setting, never its value.
+                    warn!(
+                        hand = %def.id,
+                        watch = %watch.name,
+                        setting = %key,
+                        "Hand watch skipped: setting value is unsafe here (argv value starting with '-', or URL value with '@', '/', '?', '#', '\\' or whitespace)"
+                    );
+                    changed |= disable_olds("unsafe setting value");
+                    continue;
+                }
+            };
+            let action = CronAction::Probe {
+                source,
+                message: watch.message.clone(),
+                env: watch.env.clone(),
+                fresh_session: watch.fresh_session,
+                timeout_secs: watch.timeout_secs,
+                wake_on_first: watch.wake_on_first,
+            };
+            let kept = olds.first();
+            let job = CronJob {
+                id: kept.map_or_else(CronJobId::new, |j| j.id),
+                agent_id,
+                name: name.clone(),
+                enabled: true,
+                schedule: CronSchedule::Every {
+                    every_secs: watch.every_secs,
+                },
+                action,
+                delivery: CronDelivery::None,
+                delivery_targets: Vec::new(),
+                created_at: kept.map_or_else(chrono::Utc::now, |j| j.created_at),
+                last_run: kept.and_then(|j| j.last_run),
+                next_run: None,
+            };
+
+            // Validate before replacing so a bad watch never drops the old job.
+            if let Err(e) = job.validate(0) {
+                warn!(hand = %def.id, watch = %watch.name, error = %e, "Invalid hand watch, skipped");
+                changed |= disable_olds("invalid watch");
+                continue;
+            }
+
+            // Merge the probe state of every (trusted) job with this name;
+            // the kept job's own ids go last (newest).
+            let mut duplicate_seen: Vec<Vec<String>> = Vec::new();
+            let mut kept_seen: Vec<String> = Vec::new();
+            let mut seeded = false;
+            let new_action = serde_json::to_value(&job.action).ok();
+            for old in &olds {
+                if let Some((old_seen, old_seeded)) = self.cron_scheduler.probe_state(old.id) {
+                    if old.id == job.id {
+                        kept_seen = old_seen;
+                    } else {
+                        duplicate_seen.push(old_seen);
+                    }
+                    seeded |= old_seeded;
+                }
+                let _ = self.cron_scheduler.remove_job(old.id);
+                // A stale ETag must not suppress the first run of a changed
+                // source (or linger for a removed duplicate).
+                if old.id != job.id || serde_json::to_value(&old.action).ok() != new_action {
+                    self.probe_etags.remove(&old.id);
+                }
+                changed = true;
+            }
+            let seen = crate::cron::merge_probe_seen(&duplicate_seen, &kept_seen);
+
+            match self.cron_scheduler.add_job(job, false) {
+                Ok(id) => {
+                    if seeded || !seen.is_empty() {
+                        self.cron_scheduler.record_probe_items(id, &seen, seeded);
+                    }
+                    self.cron_scheduler.set_probe_env_trusted(id, true);
+                    changed = true;
+                }
+                Err(e) => {
+                    warn!(hand = %def.id, watch = %watch.name, error = %e, "Failed to create hand watch job");
+                }
+            }
+        }
+
+        if changed {
+            if let Err(e) = self.cron_scheduler.persist() {
+                warn!("Failed to persist cron jobs after hand watch sync: {e}");
+            }
+        }
     }
 
     /// Deactivate a hand: kill agent and remove instance.
@@ -4510,6 +4740,11 @@ impl OpenFangKernel {
                                             "Failed to persist cron jobs after hand restore: {e}"
                                         );
                                     }
+                                    // Migrated watch jobs may duplicate the ones
+                                    // activate_hand just created; re-sync keeps one.
+                                    if let Some(def) = self.hand_registry.get_definition(&hand_id) {
+                                        self.sync_hand_watches(&def, &inst.config, new_id);
+                                    }
                                 }
                                 // Reassign triggers (#519). Currently a no-op on
                                 // cold boot (triggers are in-memory only), but
@@ -4763,6 +4998,17 @@ impl OpenFangKernel {
 
                     let due = kernel.cron_scheduler.due_jobs();
                     for job in due {
+                        // Probes run in their own task (under the probe's
+                        // hard timeouts) so they never block other jobs.
+                        // A probe still running (from an earlier tick or a
+                        // manual run) is skipped rather than run twice.
+                        if matches!(
+                            job.action,
+                            openfang_types::scheduler::CronAction::Probe { .. }
+                        ) {
+                            spawn_cron_probe(&kernel, job);
+                            continue;
+                        }
                         let job_name = job.name.clone();
                         tracing::debug!(job = %job_name, "Cron: firing scheduled job");
                         match kernel.cron_run_job(&job).await {
@@ -6732,66 +6978,8 @@ impl OpenFangKernel {
                 fresh_session,
                 ..
             } => {
-                let timeout_s = timeout_secs.unwrap_or(120);
-                let timeout = std::time::Duration::from_secs(timeout_s);
-                let delivery = job.delivery.clone();
-                let delivery_targets = job.delivery_targets.clone();
-                let kh: Arc<dyn KernelHandle> = self.clone();
-                let run = async {
-                    if *fresh_session {
-                        let session_id = self.reset_cron_job_session(agent_id, job_id)?;
-                        self.send_message_in_session(agent_id, message, Some(kh), session_id)
-                            .await
-                    } else {
-                        self.send_message_with_handle(agent_id, message, Some(kh), None, None)
-                            .await
-                    }
-                };
-                match tokio::time::timeout(timeout, run).await {
-                    Ok(Ok(result)) => {
-                        // Multi-destination fan-out (never aborts the job on delivery error).
-                        cron_fan_out_targets(self, job_name, &result.response, &delivery_targets)
-                            .await;
-                        let delivered_to_channel =
-                            cron_deliver_response(self, agent_id, &result.response, &delivery)
-                                .await
-                                .is_ok();
-                        // Publish event for WS broadcast (API layer subscribes and pushes to WebSocket connections).
-                        let cron_event = Event::new(
-                            AgentId::new(),
-                            EventTarget::System,
-                            EventPayload::System(SystemEvent::CronJobExecuted {
-                                agent_id,
-                                job_id: job_id.to_string(),
-                                job_name: job_name.clone(),
-                                trigger_message: message.clone(),
-                                response: result.response.clone(),
-                                delivered_to_channel,
-                            }),
-                        );
-                        self.publish_event(cron_event).await;
-                        // Note: WS broadcast happens regardless of channel delivery success/failure.
-                        // Channel delivery failure is recorded as a job failure.
-                        if delivered_to_channel {
-                            self.cron_scheduler.record_success(job_id);
-                            Ok(result.response)
-                        } else {
-                            self.cron_scheduler
-                                .record_failure(job_id, "channel delivery failed");
-                            Err("channel delivery failed".to_string())
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        let err_msg = format!("{e}");
-                        self.cron_scheduler.record_failure(job_id, &err_msg);
-                        Err(err_msg)
-                    }
-                    Err(_) => {
-                        let err_msg = format!("timed out after {timeout_s}s");
-                        self.cron_scheduler.record_failure(job_id, &err_msg);
-                        Err(err_msg)
-                    }
-                }
+                self.run_cron_agent_turn(job, message, *timeout_secs, *fresh_session)
+                    .await
             }
             CronAction::WorkflowRun {
                 workflow_id,
@@ -6861,8 +7049,539 @@ impl OpenFangKernel {
                     }
                 }
             }
+            CronAction::Probe {
+                message,
+                fresh_session,
+                timeout_secs,
+                ..
+            } => {
+                // One run per probe job at a time, on every path (tick loop
+                // and manual runs from the API).
+                let Some(_in_flight) = ProbeInFlight::acquire(&self.probes_in_flight, job_id)
+                else {
+                    debug!(job = %job_name, "Cron: probe already running, skipped");
+                    return Ok("probe already running".to_string());
+                };
+                if self.cron_owner_hand_paused(agent_id) {
+                    debug!(job = %job_name, "Cron: probe skipped, hand is paused");
+                    return Ok("probe skipped: hand is paused".to_string());
+                }
+                match self.cron_probe_step(job).await? {
+                    ProbeDecision::Seed { ids } => {
+                        Ok(format!("probe seeded with {} item id(s)", ids.len()))
+                    }
+                    ProbeDecision::Noop => Ok("probe found no new items".to_string()),
+                    ProbeDecision::Wake { items } => {
+                        let rendered = crate::probe::render_message(message, &items);
+                        let wake = crate::probe::wake_message(job_name, &rendered);
+                        self.run_cron_agent_turn(job, &wake, *timeout_secs, *fresh_session)
+                            .await
+                    }
+                }
+            }
         }
     }
+
+    /// Run one agent turn for a cron job (the `AgentTurn` path, shared with
+    /// probe wakes): timeout, optional per-job fresh session, fan-out and
+    /// channel delivery, `CronJobExecuted` event, success/failure recording.
+    async fn run_cron_agent_turn(
+        self: &Arc<Self>,
+        job: &openfang_types::scheduler::CronJob,
+        message: &str,
+        timeout_secs: Option<u64>,
+        fresh_session: bool,
+    ) -> Result<String, String> {
+        let job_id = job.id;
+        let agent_id = job.agent_id;
+        let job_name = &job.name;
+        let timeout_s = timeout_secs.unwrap_or(120);
+        let timeout = std::time::Duration::from_secs(timeout_s);
+        let delivery = job.delivery.clone();
+        let delivery_targets = job.delivery_targets.clone();
+        let kh: Arc<dyn KernelHandle> = self.clone();
+        // Wait for the agent's message lock before starting the clock: the
+        // timeout bounds the turn itself, not the time spent queued behind
+        // other turns of the same agent. The job session is reset under the
+        // lock, so a running turn never sees it cleared.
+        let agent_lock = self.agent_msg_lock(agent_id).lock_owned().await;
+        let run = async {
+            let session_override = if fresh_session {
+                Some(self.reset_cron_job_session(agent_id, job_id)?)
+            } else {
+                None
+            };
+            self.send_message_locked(
+                agent_id,
+                message,
+                Some(kh),
+                None,
+                None,
+                None,
+                session_override,
+            )
+            .await
+        };
+        let outcome = tokio::time::timeout(timeout, run).await;
+        // Delivery below does not need the agent; release it first.
+        drop(agent_lock);
+        match outcome {
+            Ok(Ok(result)) => {
+                // Multi-destination fan-out (never aborts the job on delivery error).
+                cron_fan_out_targets(self, job_name, &result.response, &delivery_targets).await;
+                let delivered_to_channel =
+                    cron_deliver_response(self, agent_id, &result.response, &delivery)
+                        .await
+                        .is_ok();
+                // Publish event for WS broadcast (API layer subscribes and pushes to WebSocket connections).
+                let cron_event = Event::new(
+                    AgentId::new(),
+                    EventTarget::System,
+                    EventPayload::System(SystemEvent::CronJobExecuted {
+                        agent_id,
+                        job_id: job_id.to_string(),
+                        job_name: job_name.clone(),
+                        trigger_message: message.to_string(),
+                        response: result.response.clone(),
+                        delivered_to_channel,
+                    }),
+                );
+                self.publish_event(cron_event).await;
+                // Note: WS broadcast happens regardless of channel delivery success/failure.
+                // Channel delivery failure is recorded as a job failure.
+                if delivered_to_channel {
+                    self.cron_scheduler.record_success(job_id);
+                    Ok(result.response)
+                } else {
+                    self.cron_scheduler
+                        .record_failure(job_id, "channel delivery failed");
+                    Err("channel delivery failed".to_string())
+                }
+            }
+            Ok(Err(e)) => {
+                let err_msg = format!("{e}");
+                self.cron_scheduler.record_failure(job_id, &err_msg);
+                Err(err_msg)
+            }
+            Err(_) => {
+                let err_msg = format!("timed out after {timeout_s}s");
+                self.cron_scheduler.record_failure(job_id, &err_msg);
+                Err(err_msg)
+            }
+        }
+    }
+
+    /// Create a cron job from the operator REST API (`POST /api/cron/jobs`,
+    /// `POST /api/schedules`). Unlike the agent `cron_create` tool, this may
+    /// create command probes; such jobs are never env-trusted.
+    pub fn operator_cron_create(
+        &self,
+        agent_id: &str,
+        job_json: serde_json::Value,
+    ) -> Result<String, String> {
+        self.create_cron_job_from_json(agent_id, job_json, CronCreator::Operator)
+    }
+
+    /// Parse, check and add a cron job described by `job_json` (the
+    /// `cron_create` tool / REST body shape) for `agent_id`.
+    fn create_cron_job_from_json(
+        &self,
+        agent_id: &str,
+        job_json: serde_json::Value,
+        creator: CronCreator,
+    ) -> Result<String, String> {
+        use openfang_types::scheduler::{
+            CronAction, CronDelivery, CronDeliveryTarget, CronJob, CronJobId, CronSchedule,
+            ProbeSource,
+        };
+
+        let name = job_json["name"]
+            .as_str()
+            .ok_or("Missing 'name' field")?
+            .to_string();
+        // Only sync_hand_watches creates (trusted) hand watch jobs.
+        if name.starts_with("hand-watch-") {
+            return Err(
+                "job names starting with 'hand-watch-' are reserved for hand watches".into(),
+            );
+        }
+        let schedule: CronSchedule = serde_json::from_value(job_json["schedule"].clone())
+            .map_err(|e| format!("Invalid schedule: {e}"))?;
+        let action: CronAction = serde_json::from_value(job_json["action"].clone())
+            .map_err(|e| format!("Invalid action: {e}"))?;
+        let delivery: CronDelivery = if job_json["delivery"].is_object() {
+            serde_json::from_value(job_json["delivery"].clone())
+                .map_err(|e| format!("Invalid delivery: {e}"))?
+        } else {
+            CronDelivery::None
+        };
+        let delivery_targets: Vec<CronDeliveryTarget> = if job_json["delivery_targets"].is_array() {
+            serde_json::from_value(job_json["delivery_targets"].clone())
+                .map_err(|e| format!("Invalid delivery_targets: {e}"))?
+        } else {
+            Vec::new()
+        };
+        let one_shot = job_json["one_shot"].as_bool().unwrap_or(false);
+
+        let aid = openfang_types::agent::AgentId(
+            uuid::Uuid::parse_str(agent_id).map_err(|e| format!("Invalid agent ID: {e}"))?,
+        );
+
+        // Agents can create only HTTP probes; command probes come from hand
+        // [[watches]] (or the operator API, untrusted).
+        if creator == CronCreator::Agent
+            && matches!(
+                &action,
+                CronAction::Probe {
+                    source: ProbeSource::Command { .. },
+                    ..
+                }
+            )
+        {
+            return Err(
+                "agents can only create http probes; command probes come from hand [[watches]]"
+                    .to_string(),
+            );
+        }
+
+        // Probes created here (agent or operator API) are never env-trusted:
+        // they may only read env the agent already has.
+        if let CronAction::Probe { env, .. } = &action {
+            let allowed = self
+                .registry
+                .get(aid)
+                .map(|entry| crate::probe::agent_allowed_env(&entry.manifest))
+                .unwrap_or_default();
+            crate::probe::resolve_probe_env(env, &allowed, false)?;
+        }
+
+        let job = CronJob {
+            id: CronJobId::new(),
+            agent_id: aid,
+            name,
+            schedule,
+            action,
+            delivery,
+            delivery_targets,
+            enabled: true,
+            created_at: chrono::Utc::now(),
+            next_run: None,
+            last_run: None,
+        };
+
+        let id = self
+            .cron_scheduler
+            .add_job(job, one_shot)
+            .map_err(|e| format!("{e}"))?;
+
+        // Persist after adding
+        if let Err(e) = self.cron_scheduler.persist() {
+            tracing::warn!("Failed to persist cron jobs: {e}");
+        }
+
+        Ok(serde_json::json!({
+            "job_id": id.to_string(),
+            "status": "created"
+        })
+        .to_string())
+    }
+
+    /// Drop the in-memory probe ETags of cron jobs that no longer exist.
+    pub fn prune_probe_etags(&self) {
+        self.probe_etags
+            .retain(|id, _| self.cron_scheduler.get_job(*id).is_some());
+    }
+
+    /// `<openfang home>/probes/<job_id>`, created with mode 0700: the private
+    /// working directory of a trusted (hand watch) probe job.
+    fn probe_isolated_home(
+        &self,
+        job_id: openfang_types::scheduler::CronJobId,
+    ) -> Result<std::path::PathBuf, String> {
+        let dir = self.config.home_dir.join("probes").join(job_id.to_string());
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .map_err(|e| format!("cannot create probe directory: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("cannot set probe directory permissions: {e}"))?;
+        }
+        Ok(dir)
+    }
+
+    /// Whether the agent belongs to a hand instance that is paused.
+    fn cron_owner_hand_paused(&self, agent_id: AgentId) -> bool {
+        self.hand_registry
+            .find_by_agent(agent_id)
+            .is_some_and(|inst| inst.status == openfang_hands::HandStatus::Paused)
+    }
+
+    /// Run a probe job's source once, update its seen ids, and decide whether
+    /// to wake the agent. Records failures (5-strikes rule) and no-op
+    /// successes; a `Wake` is recorded by the agent turn that follows.
+    pub(crate) async fn cron_probe_step(
+        &self,
+        job: &openfang_types::scheduler::CronJob,
+    ) -> Result<ProbeDecision, String> {
+        let job_id = job.id;
+        let result = self.cron_probe_run(job).await;
+        let output = match result {
+            Ok(output) => output,
+            Err(e) => {
+                self.cron_scheduler.record_failure(job_id, &e);
+                return Err(e);
+            }
+        };
+        let items = match output {
+            crate::probe::ProbeOutput::NotModified => {
+                self.cron_scheduler.record_probe_noop(job_id);
+                return Ok(ProbeDecision::Noop);
+            }
+            crate::probe::ProbeOutput::Items { items, etag } => {
+                match etag {
+                    Some(etag) => {
+                        self.probe_etags.insert(job_id, etag);
+                    }
+                    None => {
+                        self.probe_etags.remove(&job_id);
+                    }
+                }
+                items
+            }
+        };
+
+        let wake_on_first = matches!(
+            job.action,
+            openfang_types::scheduler::CronAction::Probe {
+                wake_on_first: true,
+                ..
+            }
+        );
+        let (seen, seeded) = self.cron_scheduler.probe_state(job_id).unwrap_or_default();
+        let decision = crate::probe::decide(&items, &seen, seeded, wake_on_first);
+        match &decision {
+            ProbeDecision::Seed { ids } => {
+                self.cron_scheduler.record_probe_items(job_id, ids, true);
+                self.cron_scheduler.record_probe_noop(job_id);
+            }
+            ProbeDecision::Noop => {
+                self.cron_scheduler.record_probe_noop(job_id);
+                return Ok(decision);
+            }
+            ProbeDecision::Wake { items } => {
+                let ids: Vec<String> = items
+                    .iter()
+                    .filter_map(crate::probe::item_id)
+                    .map(str::to_string)
+                    .collect();
+                self.cron_scheduler.record_probe_items(job_id, &ids, true);
+            }
+        }
+        if let Err(e) = self.cron_scheduler.persist() {
+            warn!("Failed to persist cron jobs: {e}");
+        }
+        Ok(decision)
+    }
+
+    /// Resolve a probe's env and working directory from its owning agent and
+    /// run the source once.
+    async fn cron_probe_run(
+        &self,
+        job: &openfang_types::scheduler::CronJob,
+    ) -> Result<crate::probe::ProbeOutput, String> {
+        let openfang_types::scheduler::CronAction::Probe { source, env, .. } = &job.action else {
+            return Err("not a probe job".to_string());
+        };
+        let entry = self
+            .registry
+            .get(job.agent_id)
+            .ok_or_else(|| format!("agent not found: {}", job.agent_id))?;
+        let allowed = crate::probe::agent_allowed_env(&entry.manifest);
+        let trusted = self
+            .cron_scheduler
+            .get_meta(job.id)
+            .is_some_and(|meta| meta.probe_env_trusted);
+        let pairs = crate::probe::resolve_probe_env(env, &allowed, trusted)?;
+        let values = crate::probe::lookup_env_values(&pairs)?;
+        let etag = self.probe_etags.get(&job.id).map(|e| e.value().clone());
+        // Trusted (hand watch) probes run in their own private directory,
+        // not the agent's workspace.
+        let isolated_home = if trusted {
+            Some(self.probe_isolated_home(job.id)?)
+        } else {
+            None
+        };
+        let ctx = crate::probe::ProbeRunContext {
+            env: &values,
+            passthrough: &allowed,
+            cwd: isolated_home
+                .as_deref()
+                .or(entry.manifest.workspace.as_deref()),
+            workspace: entry.manifest.workspace.as_deref(),
+            isolated_home: isolated_home.as_deref(),
+            etag: etag.as_deref(),
+            ssrf_allowed_hosts: &self.config.web.fetch.ssrf_allowed_hosts,
+        };
+        crate::probe::run_probe(source, &ctx).await
+    }
+}
+
+/// Who asked for a cron job through [`OpenFangKernel::create_cron_job_from_json`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CronCreator {
+    /// An agent, via the `cron_create` tool: HTTP probes only.
+    Agent,
+    /// The operator REST API: command probes allowed, never env-trusted.
+    Operator,
+}
+
+/// Run a due probe job in its own task, so it never blocks other jobs.
+/// `cron_run_job` skips the run if the job is already in flight.
+fn spawn_cron_probe(kernel: &Arc<OpenFangKernel>, job: openfang_types::scheduler::CronJob) {
+    let kernel = Arc::clone(kernel);
+    tokio::spawn(async move {
+        tracing::debug!(job = %job.name, "Cron: firing probe job");
+        match kernel.cron_run_job(&job).await {
+            Ok(outcome) => tracing::debug!(job = %job.name, %outcome, "Cron probe finished"),
+            Err(e) => tracing::warn!(job = %job.name, error = %e, "Cron probe failed"),
+        }
+    });
+}
+
+/// Marks a probe job as running; clears the mark when dropped (even on
+/// panic or cancellation).
+struct ProbeInFlight<'a> {
+    set: &'a dashmap::DashSet<openfang_types::scheduler::CronJobId>,
+    id: openfang_types::scheduler::CronJobId,
+}
+
+impl<'a> ProbeInFlight<'a> {
+    /// `None` if a run of this job is already in flight.
+    ///
+    /// The guard is built only when this call inserted the mark: a guard
+    /// built eagerly and then discarded would run `Drop` and clear the mark
+    /// of the run that is still in flight.
+    fn acquire(
+        set: &'a dashmap::DashSet<openfang_types::scheduler::CronJobId>,
+        id: openfang_types::scheduler::CronJobId,
+    ) -> Option<Self> {
+        if set.insert(id) {
+            Some(Self { set, id })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ProbeInFlight<'_> {
+    fn drop(&mut self) {
+        self.set.remove(&self.id);
+    }
+}
+
+/// Env names a hand passes to its watches only: the SOURCE of every watch
+/// env entry, plain (`NAME`) or aliased (`TARGET=SOURCE`). These are kept out
+/// of the agent's `hand_allowed_env`: if a watch uses a name, the agent does
+/// not get it, even when a `[[requires]]` entry declares it.
+fn watch_only_env_sources(
+    watches: &[openfang_hands::HandWatch],
+) -> std::collections::HashSet<&str> {
+    watches
+        .iter()
+        .flat_map(|w| w.env.iter())
+        .filter_map(|entry| openfang_types::scheduler::parse_probe_env_entry(entry).ok())
+        .map(|(_, source)| source)
+        .collect()
+}
+
+/// Resolved value of each declared hand setting: the instance config's
+/// string value, falling back to the setting's default.
+fn resolved_setting_values(
+    settings: &[openfang_hands::HandSetting],
+    config: &std::collections::HashMap<String, serde_json::Value>,
+) -> Vec<(String, String)> {
+    settings
+        .iter()
+        .map(|s| {
+            let value = config
+                .get(&s.key)
+                .and_then(|v| v.as_str())
+                .unwrap_or(&s.default);
+            (s.key.clone(), value.to_string())
+        })
+        .collect()
+}
+
+/// Replace `{{setting_key}}` with the resolved setting value in a probe's
+/// argv elements and URL. Unknown keys are left as they are.
+///
+/// Values are checked before they are substituted: an argv value must not
+/// start with `-` (no option injection) and a URL value must not contain
+/// `@`, `/`, `?`, `#`, `\` or whitespace (no host, path or query
+/// injection). On a violation, returns `Err` with the setting key (never the
+/// value).
+fn interpolate_probe_source(
+    source: &openfang_types::scheduler::ProbeSource,
+    settings: &[(String, String)],
+) -> Result<openfang_types::scheduler::ProbeSource, String> {
+    use openfang_types::scheduler::ProbeSource;
+    let argv_value_ok = |v: &str| !v.starts_with('-');
+    let url_value_ok = |v: &str| {
+        !v.chars()
+            .any(|c| matches!(c, '@' | '/' | '?' | '#' | '\\') || c.is_whitespace())
+    };
+    // Single pass, so a substituted value is never interpolated again.
+    let interpolate = |text: &str, value_ok: &dyn Fn(&str) -> bool| -> Result<String, String> {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find("{{") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let value = after.find("}}").and_then(|end| {
+                let key = &after[..end];
+                settings
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(k, v)| (k, v, end))
+            });
+            match value {
+                Some((key, v, end)) => {
+                    if !value_ok(v) {
+                        return Err(key.clone());
+                    }
+                    out.push_str(v);
+                    rest = &after[end + 2..];
+                }
+                None => {
+                    out.push_str("{{");
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        Ok(out)
+    };
+    Ok(match source {
+        ProbeSource::Command { argv } => ProbeSource::Command {
+            argv: argv
+                .iter()
+                .map(|a| interpolate(a, &argv_value_ok))
+                .collect::<Result<_, _>>()?,
+        },
+        ProbeSource::Http { url, headers } => ProbeSource::Http {
+            url: interpolate(url, &url_value_ok)?,
+            headers: headers.clone(),
+        },
+    })
 }
 
 /// Convert a manifest's capability declarations into Capability enums.
@@ -7512,65 +8231,7 @@ impl KernelHandle for OpenFangKernel {
         agent_id: &str,
         job_json: serde_json::Value,
     ) -> Result<String, String> {
-        use openfang_types::scheduler::{
-            CronAction, CronDelivery, CronDeliveryTarget, CronJob, CronJobId, CronSchedule,
-        };
-
-        let name = job_json["name"]
-            .as_str()
-            .ok_or("Missing 'name' field")?
-            .to_string();
-        let schedule: CronSchedule = serde_json::from_value(job_json["schedule"].clone())
-            .map_err(|e| format!("Invalid schedule: {e}"))?;
-        let action: CronAction = serde_json::from_value(job_json["action"].clone())
-            .map_err(|e| format!("Invalid action: {e}"))?;
-        let delivery: CronDelivery = if job_json["delivery"].is_object() {
-            serde_json::from_value(job_json["delivery"].clone())
-                .map_err(|e| format!("Invalid delivery: {e}"))?
-        } else {
-            CronDelivery::None
-        };
-        let delivery_targets: Vec<CronDeliveryTarget> = if job_json["delivery_targets"].is_array() {
-            serde_json::from_value(job_json["delivery_targets"].clone())
-                .map_err(|e| format!("Invalid delivery_targets: {e}"))?
-        } else {
-            Vec::new()
-        };
-        let one_shot = job_json["one_shot"].as_bool().unwrap_or(false);
-
-        let aid = openfang_types::agent::AgentId(
-            uuid::Uuid::parse_str(agent_id).map_err(|e| format!("Invalid agent ID: {e}"))?,
-        );
-
-        let job = CronJob {
-            id: CronJobId::new(),
-            agent_id: aid,
-            name,
-            schedule,
-            action,
-            delivery,
-            delivery_targets,
-            enabled: true,
-            created_at: chrono::Utc::now(),
-            next_run: None,
-            last_run: None,
-        };
-
-        let id = self
-            .cron_scheduler
-            .add_job(job, one_shot)
-            .map_err(|e| format!("{e}"))?;
-
-        // Persist after adding
-        if let Err(e) = self.cron_scheduler.persist() {
-            tracing::warn!("Failed to persist cron jobs: {e}");
-        }
-
-        Ok(serde_json::json!({
-            "job_id": id.to_string(),
-            "status": "created"
-        })
-        .to_string())
+        self.create_cron_job_from_json(agent_id, job_json, CronCreator::Agent)
     }
 
     async fn cron_list(&self, agent_id: &str) -> Result<Vec<serde_json::Value>, String> {
@@ -7592,6 +8253,7 @@ impl KernelHandle for OpenFangKernel {
         self.cron_scheduler
             .remove_job(id)
             .map_err(|e| format!("{e}"))?;
+        self.probe_etags.remove(&id);
 
         // Persist after removal
         if let Err(e) = self.cron_scheduler.persist() {
@@ -8721,6 +9383,553 @@ system_prompt = "You are a test agent."
     }
 
     // ----------------------------------------------------------------------
+    // Hand-declared watches ([[watches]] in HAND.toml) become probe cron jobs.
+    // ----------------------------------------------------------------------
+
+    const WATCH_HAND_TOML: &str = r#"
+id = "watch-hand"
+name = "watch-hand"
+description = "hand watch test"
+category = "development"
+tools = ["shell_exec"]
+
+[[requires]]
+key = "WATCH_AGENT_TOKEN"
+label = "Agent token"
+requirement_type = "api_key"
+check_value = "WATCH_AGENT_TOKEN"
+
+[[requires]]
+key = "WATCH_NOTIFY_TOKEN"
+label = "Notify token"
+requirement_type = "api_key"
+check_value = "WATCH_NOTIFY_TOKEN"
+
+[[settings]]
+key = "repo"
+label = "Repo"
+setting_type = "text"
+default = "acme/api"
+
+[agent]
+name = "watch-hand-agent"
+description = "Test agent"
+system_prompt = "You are a test agent."
+
+[[watches]]
+name = "notifications"
+every_secs = 120
+message = "new: {{items}}"
+env = ["GH_TOKEN=WATCH_NOTIFY_TOKEN"]
+
+[watches.source]
+type = "command"
+argv = ["gh", "api", "repos/{{repo}}/notifications", "{{unknown}}"]
+"#;
+
+    fn boot_watch_hand_kernel(tmp: &tempfile::TempDir) -> OpenFangKernel {
+        boot_watch_hand_kernel_with(tmp, WATCH_HAND_TOML)
+    }
+
+    fn boot_watch_hand_kernel_with(tmp: &tempfile::TempDir, hand_toml: &str) -> OpenFangKernel {
+        let home_dir = tmp.path().join("openfang-kernel-hand-watch-test");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let config = KernelConfig {
+            home_dir: home_dir.clone(),
+            data_dir: home_dir.join("data"),
+            ..KernelConfig::default()
+        };
+        let kernel = OpenFangKernel::boot_with_config(config).expect("kernel boots");
+        kernel
+            .hand_registry
+            .install_from_content(hand_toml, "")
+            .expect("install watch hand");
+        kernel
+    }
+
+    fn watch_jobs(
+        kernel: &OpenFangKernel,
+        agent_id: AgentId,
+    ) -> Vec<openfang_types::scheduler::CronJob> {
+        kernel
+            .cron_scheduler
+            .list_jobs(agent_id)
+            .into_iter()
+            .filter(|j| j.name.starts_with("hand-watch-"))
+            .collect()
+    }
+
+    #[test]
+    fn test_hand_watch_creates_trusted_probe_job() {
+        use openfang_types::scheduler::{CronAction, CronSchedule, ProbeSource};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let agent_id = instance.agent_id.expect("hand agent id");
+
+        let jobs = watch_jobs(&kernel, agent_id);
+        assert_eq!(jobs.len(), 1, "exactly one watch job: {jobs:?}");
+        let job = &jobs[0];
+        assert_eq!(job.name, "hand-watch-watch-hand-notifications");
+        assert!(matches!(
+            job.schedule,
+            CronSchedule::Every { every_secs: 120 }
+        ));
+        match &job.action {
+            CronAction::Probe {
+                source,
+                message,
+                env,
+                fresh_session,
+                wake_on_first,
+                ..
+            } => {
+                assert_eq!(
+                    source,
+                    &ProbeSource::Command {
+                        argv: vec![
+                            "gh".into(),
+                            "api".into(),
+                            "repos/acme/api/notifications".into(),
+                            "{{unknown}}".into(),
+                        ]
+                    },
+                    "settings interpolated, unknown keys left as they are"
+                );
+                assert_eq!(message, "new: {{items}}");
+                assert_eq!(env, &vec!["GH_TOKEN=WATCH_NOTIFY_TOKEN".to_string()]);
+                assert!(*fresh_session);
+                assert!(!*wake_on_first);
+            }
+            other => panic!("expected Probe, got {other:?}"),
+        }
+        let meta = kernel.cron_scheduler.get_meta(job.id).unwrap();
+        assert!(meta.probe_env_trusted, "watch job must be env-trusted");
+
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn test_hand_watch_reactivation_keeps_probe_seen_without_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+
+        let first = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let agent_id = first.agent_id.expect("hand agent id");
+        let job_id = watch_jobs(&kernel, agent_id)[0].id;
+        let ids = vec!["a".to_string(), "b".to_string()];
+        kernel.cron_scheduler.record_probe_items(job_id, &ids, true);
+
+        // Simulate a restart: the hand instance goes away but the agent and
+        // its cron jobs remain, then the hand is activated again.
+        kernel
+            .hand_registry
+            .deactivate(first.instance_id)
+            .expect("drop hand instance");
+        let second = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should reactivate");
+        let agent_id = second.agent_id.expect("hand agent id");
+
+        let jobs = watch_jobs(&kernel, agent_id);
+        assert_eq!(jobs.len(), 1, "watch job must not be duplicated: {jobs:?}");
+        let (seen, seeded) = kernel.cron_scheduler.probe_state(jobs[0].id).unwrap();
+        assert_eq!(seen, ids, "probe_seen must survive reactivation");
+        assert!(seeded);
+        let meta = kernel.cron_scheduler.get_meta(jobs[0].id).unwrap();
+        assert!(meta.probe_env_trusted);
+
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn test_hand_watch_only_env_not_in_agent_allowed_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let entry = kernel
+            .registry
+            .get(instance.agent_id.expect("hand agent id"))
+            .expect("hand agent entry");
+        let allowed: Vec<String> = entry
+            .manifest
+            .metadata
+            .get("hand_allowed_env")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        assert!(
+            allowed.iter().any(|n| n == "WATCH_AGENT_TOKEN"),
+            "normal api_key requirement stays allowed: {allowed:?}"
+        );
+        assert!(
+            !allowed.iter().any(|n| n == "WATCH_NOTIFY_TOKEN"),
+            "watch-only env source must not reach the agent: {allowed:?}"
+        );
+
+        kernel.shutdown();
+    }
+
+    // M1: a plain watch env name is watch-only too, even when a [[requires]]
+    // entry declares it for the agent.
+    #[test]
+    fn test_watch_only_env_sources_includes_plain_names() {
+        let watch: openfang_hands::HandWatch = serde_json::from_value(serde_json::json!({
+            "name": "w",
+            "every_secs": 60,
+            "message": "{{items}}",
+            "env": ["PLAIN_TOKEN", "GH_TOKEN=ALIASED_SOURCE"],
+            "source": {"type": "http", "url": "https://example.com/x"},
+        }))
+        .unwrap();
+        let watches = [watch];
+        let sources = watch_only_env_sources(&watches);
+        assert!(sources.contains("PLAIN_TOKEN"), "{sources:?}");
+        assert!(sources.contains("ALIASED_SOURCE"), "{sources:?}");
+        assert!(!sources.contains("GH_TOKEN"), "{sources:?}");
+    }
+
+    #[test]
+    fn test_hand_watch_plain_env_not_in_agent_allowed_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = WATCH_HAND_TOML.replace(
+            r#"env = ["GH_TOKEN=WATCH_NOTIFY_TOKEN"]"#,
+            r#"env = ["GH_TOKEN=WATCH_NOTIFY_TOKEN", "WATCH_AGENT_TOKEN"]"#,
+        );
+        let kernel = boot_watch_hand_kernel_with(&tmp, &toml);
+
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let entry = kernel
+            .registry
+            .get(instance.agent_id.expect("hand agent id"))
+            .expect("hand agent entry");
+        let allowed: Vec<String> = entry
+            .manifest
+            .metadata
+            .get("hand_allowed_env")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        assert!(
+            !allowed.iter().any(|n| n == "WATCH_AGENT_TOKEN"),
+            "a name used by a watch must not reach the agent: {allowed:?}"
+        );
+        assert!(
+            !allowed.iter().any(|n| n == "WATCH_NOTIFY_TOKEN"),
+            "{allowed:?}"
+        );
+
+        kernel.shutdown();
+    }
+
+    // M3/L1: syncing resets a watch job to its declared state, keeps only
+    // probe state, and merges duplicates' seen ids.
+    #[test]
+    fn test_hand_watch_sync_resets_job_and_merges_duplicates() {
+        use openfang_types::scheduler::{CronDelivery, CronDeliveryTarget, CronJobId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let agent_id = instance.agent_id.expect("hand agent id");
+        let original = watch_jobs(&kernel, agent_id).remove(0);
+
+        // Tamper with the job and add a duplicate with a longer seen list.
+        kernel.cron_scheduler.remove_job(original.id).unwrap();
+        let mut tampered = original.clone();
+        tampered.enabled = false;
+        tampered.delivery = CronDelivery::LastChannel;
+        tampered.delivery_targets = vec![CronDeliveryTarget::Channel {
+            channel_type: "telegram".to_string(),
+            recipient: "123".to_string(),
+        }];
+        let tampered_id = kernel.cron_scheduler.add_job(tampered, false).unwrap();
+        kernel
+            .cron_scheduler
+            .set_probe_env_trusted(tampered_id, true);
+        kernel.cron_scheduler.record_failure(tampered_id, "boom");
+        kernel.cron_scheduler.record_failure(tampered_id, "boom");
+        kernel.cron_scheduler.record_probe_items(
+            tampered_id,
+            &["a".to_string(), "b".to_string()],
+            true,
+        );
+        let mut duplicate = original.clone();
+        duplicate.id = CronJobId::new();
+        let duplicate_id = kernel.cron_scheduler.add_job(duplicate, false).unwrap();
+        // A trusted duplicate, e.g. migrated from a pre-restart agent id.
+        kernel
+            .cron_scheduler
+            .set_probe_env_trusted(duplicate_id, true);
+        kernel.cron_scheduler.record_probe_items(
+            duplicate_id,
+            &["b".to_string(), "c".to_string(), "d".to_string()],
+            true,
+        );
+
+        let def = kernel.hand_registry.get_definition("watch-hand").unwrap();
+        kernel.sync_hand_watches(&def, &HashMap::new(), agent_id);
+
+        let jobs = watch_jobs(&kernel, agent_id);
+        assert_eq!(jobs.len(), 1, "duplicates merged: {jobs:?}");
+        let job = &jobs[0];
+        assert!(job.enabled, "re-enabled on sync");
+        assert!(matches!(job.delivery, CronDelivery::None));
+        assert!(job.delivery_targets.is_empty());
+        let meta = kernel.cron_scheduler.get_meta(job.id).unwrap();
+        assert_eq!(meta.consecutive_errors, 0);
+        assert!(meta.probe_env_trusted);
+        let (mut seen, seeded) = kernel.cron_scheduler.probe_state(job.id).unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["a", "b", "c", "d"]);
+        assert!(seeded);
+
+        kernel.shutdown();
+    }
+
+    // L2: unsafe setting values are refused before interpolation.
+    #[test]
+    fn test_interpolate_probe_source_rejects_unsafe_values() {
+        use openfang_types::scheduler::ProbeSource;
+
+        let argv = ProbeSource::Command {
+            argv: vec!["gh".into(), "api".into(), "{{repo}}".into()],
+        };
+        let url = ProbeSource::Http {
+            url: "https://api.example.com/repos/{{repo}}/events".into(),
+            headers: Default::default(),
+        };
+        let with = |v: &str| vec![("repo".to_string(), v.to_string())];
+
+        assert!(interpolate_probe_source(&argv, &with("acme/api")).is_ok());
+        assert_eq!(
+            interpolate_probe_source(&argv, &with("--paginate")).unwrap_err(),
+            "repo"
+        );
+        assert!(interpolate_probe_source(&url, &with("acme")).is_ok());
+        for bad in ["evil@host", "a/b", "a?b", "a#b", "a\\b", "a b", "a\tb"] {
+            assert_eq!(
+                interpolate_probe_source(&url, &with(bad)).unwrap_err(),
+                "repo",
+                "{bad:?} must be rejected in a URL"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hand_watch_skipped_for_unsafe_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+        let mut config = HashMap::new();
+        config.insert(
+            "repo".to_string(),
+            serde_json::json!("--upload-pack=touch /tmp/x"),
+        );
+        let instance = kernel
+            .activate_hand("watch-hand", config, None)
+            .expect("hand should activate");
+        let agent_id = instance.agent_id.expect("hand agent id");
+        assert!(
+            watch_jobs(&kernel, agent_id).is_empty(),
+            "watch with an unsafe setting value must not be created"
+        );
+
+        kernel.shutdown();
+    }
+
+    // C5: a watch that can no longer be rebuilt (unsafe setting value) has
+    // its existing job disabled, keeping its probe state; fixing the setting
+    // and syncing again re-enables it.
+    #[test]
+    fn test_hand_watch_disabled_for_unsafe_setting_then_reenabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let agent_id = instance.agent_id.expect("hand agent id");
+        let def = kernel.hand_registry.get_definition("watch-hand").unwrap();
+        let job_id = watch_jobs(&kernel, agent_id)[0].id;
+        let ids = vec!["a".to_string(), "b".to_string()];
+        kernel.cron_scheduler.record_probe_items(job_id, &ids, true);
+
+        let mut bad = HashMap::new();
+        bad.insert("repo".to_string(), serde_json::json!("--paginate"));
+        kernel.sync_hand_watches(&def, &bad, agent_id);
+        let jobs = watch_jobs(&kernel, agent_id);
+        assert_eq!(jobs.len(), 1, "job kept: {jobs:?}");
+        assert_eq!(jobs[0].id, job_id);
+        assert!(!jobs[0].enabled, "unbuildable watch must be disabled");
+        assert_eq!(
+            kernel.cron_scheduler.probe_state(job_id).unwrap(),
+            (ids.clone(), true),
+            "probe state kept while disabled"
+        );
+
+        kernel.sync_hand_watches(&def, &HashMap::new(), agent_id);
+        let jobs = watch_jobs(&kernel, agent_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, job_id);
+        assert!(jobs[0].enabled, "re-enabled once the setting is fixed");
+        assert_eq!(
+            kernel.cron_scheduler.probe_state(job_id).unwrap(),
+            (ids, true)
+        );
+
+        kernel.shutdown();
+    }
+
+    // C3: `hand-watch-` names are reserved; a look-alike job added by any
+    // other path is removed by the sync, never merged into the watch job.
+    #[test]
+    fn test_hand_watch_name_reserved_and_lookalike_not_merged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let agent_id = instance.agent_id.expect("hand agent id");
+        let watch = watch_jobs(&kernel, agent_id).remove(0);
+        kernel
+            .cron_scheduler
+            .record_probe_items(watch.id, &["a".to_string()], true);
+
+        let job_json = serde_json::json!({
+            "name": watch.name,
+            "schedule": {"kind": "every", "every_secs": 60},
+            "action": {
+                "kind": "probe",
+                "source": {"type": "http", "url": "https://example.com/items.json"},
+                "message": "{{items}}",
+            },
+        });
+        for creator in [CronCreator::Agent, CronCreator::Operator] {
+            let err = kernel
+                .create_cron_job_from_json(&agent_id.to_string(), job_json.clone(), creator)
+                .unwrap_err();
+            assert_eq!(
+                err, "job names starting with 'hand-watch-' are reserved for hand watches",
+                "{creator:?}"
+            );
+        }
+        assert_eq!(watch_jobs(&kernel, agent_id).len(), 1);
+
+        // A look-alike added straight to the scheduler, older than the real
+        // job so it would win any "oldest" tie-break if it were considered.
+        let add_lookalike = || {
+            let mut lookalike = watch.clone();
+            lookalike.id = openfang_types::scheduler::CronJobId::new();
+            lookalike.created_at = watch.created_at - chrono::Duration::days(1);
+            let id = kernel.cron_scheduler.add_job(lookalike, false).unwrap();
+            kernel
+                .cron_scheduler
+                .record_probe_items(id, &["evil".to_string()], true);
+            id
+        };
+
+        // Direct sync.
+        let lookalike_id = add_lookalike();
+        let def = kernel.hand_registry.get_definition("watch-hand").unwrap();
+        kernel.sync_hand_watches(&def, &HashMap::new(), agent_id);
+        let jobs = watch_jobs(&kernel, agent_id);
+        assert_eq!(jobs.len(), 1, "look-alike removed: {jobs:?}");
+        assert_eq!(jobs[0].id, watch.id, "the trusted job is kept");
+        assert!(kernel.cron_scheduler.get_job(lookalike_id).is_none());
+        assert_eq!(
+            kernel.cron_scheduler.probe_state(watch.id).unwrap().0,
+            vec!["a".to_string()],
+            "look-alike seen ids not merged"
+        );
+
+        // Reactivation: the snapshot restore re-adds the look-alike, which
+        // must still not be merged or kept.
+        add_lookalike();
+        kernel
+            .hand_registry
+            .deactivate(instance.instance_id)
+            .expect("drop hand instance");
+        let second = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should reactivate");
+        let agent_id = second.agent_id.expect("hand agent id");
+        let jobs = watch_jobs(&kernel, agent_id);
+        assert_eq!(jobs.len(), 1, "look-alike removed: {jobs:?}");
+        assert_eq!(jobs[0].id, watch.id, "the restored trusted job is kept");
+        let meta = kernel.cron_scheduler.get_meta(watch.id).unwrap();
+        assert!(meta.probe_env_trusted);
+        assert_eq!(meta.probe_seen, vec!["a".to_string()]);
+
+        kernel.shutdown();
+    }
+
+    // L5: ETags are dropped when a job is cancelled or its action changes.
+    #[tokio::test]
+    async fn test_probe_etag_removed_on_cancel_and_action_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let agent_id = instance.agent_id.expect("hand agent id");
+        let def = kernel.hand_registry.get_definition("watch-hand").unwrap();
+        let job_id = watch_jobs(&kernel, agent_id)[0].id;
+
+        // Same declaration: the ETag survives.
+        kernel.probe_etags.insert(job_id, "etag-1".to_string());
+        kernel.sync_hand_watches(&def, &HashMap::new(), agent_id);
+        assert!(kernel.probe_etags.contains_key(&job_id));
+
+        // Changed action: the ETag is dropped.
+        let mut config = HashMap::new();
+        config.insert("repo".to_string(), serde_json::json!("acme/web"));
+        kernel.sync_hand_watches(&def, &config, agent_id);
+        assert_eq!(watch_jobs(&kernel, agent_id)[0].id, job_id);
+        assert!(!kernel.probe_etags.contains_key(&job_id));
+
+        // Cancel: the ETag is dropped.
+        kernel.probe_etags.insert(job_id, "etag-2".to_string());
+        KernelHandle::cron_cancel(&kernel, &job_id.to_string())
+            .await
+            .unwrap();
+        assert!(!kernel.probe_etags.contains_key(&job_id));
+
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn test_hand_watch_removed_on_deactivation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = boot_watch_hand_kernel(&tmp);
+
+        let instance = kernel
+            .activate_hand("watch-hand", HashMap::new(), None)
+            .expect("hand should activate");
+        let agent_id = instance.agent_id.expect("hand agent id");
+        assert_eq!(watch_jobs(&kernel, agent_id).len(), 1);
+
+        kernel
+            .deactivate_hand(instance.instance_id)
+            .expect("hand should deactivate");
+        assert!(
+            kernel.cron_scheduler.list_jobs(agent_id).is_empty(),
+            "deactivation must remove the watch job"
+        );
+
+        kernel.shutdown();
+    }
+
+    // ----------------------------------------------------------------------
     // Issue #1164: Agent Stop on a hand-owned agent must also deactivate the
     // hand instance, otherwise the hand stays Active and the user cannot
     // re-activate it (wizard fails with 400 "Hand already active").
@@ -9793,6 +11002,377 @@ system_prompt = "You are a test agent."
         );
         let main = kernel.memory.get_session(main_session_id).unwrap().unwrap();
         assert_eq!(main.messages.len(), 1);
+
+        kernel.shutdown();
+    }
+
+    // ----------------------------------------------------------------------
+    // Probe cron jobs
+    // ----------------------------------------------------------------------
+
+    fn probe_test_kernel(name: &str) -> (tempfile::TempDir, Arc<OpenFangKernel>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join(name);
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let config = KernelConfig {
+            home_dir: home_dir.clone(),
+            data_dir: home_dir.join("data"),
+            ..KernelConfig::default()
+        };
+        let kernel = OpenFangKernel::boot_with_config(config).expect("kernel boots");
+        (tmp, Arc::new(kernel))
+    }
+
+    // Only the #[cfg(unix)] probe tests use this (dead code elsewhere).
+    #[cfg(unix)]
+    fn probe_job(
+        agent_id: AgentId,
+        argv: &[&str],
+        env: &[&str],
+    ) -> openfang_types::scheduler::CronJob {
+        use openfang_types::scheduler::{
+            CronAction, CronDelivery, CronJob, CronJobId, CronSchedule, ProbeSource,
+        };
+        CronJob {
+            id: CronJobId::new(),
+            agent_id,
+            name: "probe-test".to_string(),
+            schedule: CronSchedule::Every { every_secs: 60 },
+            action: CronAction::Probe {
+                source: ProbeSource::Command {
+                    argv: argv.iter().map(|a| a.to_string()).collect(),
+                },
+                message: "{{count}} new: {{items}}".to_string(),
+                env: env.iter().map(|e| e.to_string()).collect(),
+                fresh_session: true,
+                timeout_secs: None,
+                wake_on_first: false,
+            },
+            delivery: CronDelivery::None,
+            delivery_targets: Vec::new(),
+            enabled: true,
+            created_at: chrono::Utc::now(),
+            next_run: None,
+            last_run: None,
+        }
+    }
+
+    // First run seeds without waking, the same output again is a no-op, and
+    // a new id leads to a wake with only the new item.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_probe_seeds_then_noops_then_wakes() {
+        let (_tmp, kernel) = probe_test_kernel("openfang-probe-decide");
+        let agent_id = kernel
+            .spawn_agent(test_manifest("probe-agent", "probe test", vec![]))
+            .expect("spawn agent");
+
+        let argv_ab = ["printf", "%s", r#"[{"id":"a"},{"id":"b"}]"#];
+        let job_id = kernel
+            .cron_scheduler
+            .add_job(probe_job(agent_id, &argv_ab, &[]), false)
+            .unwrap();
+        let job = kernel.cron_scheduler.get_job(job_id).unwrap();
+
+        let outcome = kernel.cron_run_job(&job).await.expect("seed run succeeds");
+        assert!(outcome.contains("seeded"), "{outcome}");
+        assert_eq!(
+            kernel.cron_scheduler.probe_state(job_id),
+            Some((vec!["a".to_string(), "b".to_string()], true))
+        );
+        let meta = kernel.cron_scheduler.get_meta(job_id).unwrap();
+        assert_eq!(meta.last_status.as_deref(), Some("ok"));
+
+        assert_eq!(
+            kernel.cron_probe_step(&job).await.unwrap(),
+            ProbeDecision::Noop
+        );
+
+        let mut changed = job.clone();
+        changed.action = probe_job(
+            agent_id,
+            &["printf", "%s", r#"[{"id":"a"},{"id":"c","n":1}]"#],
+            &[],
+        )
+        .action;
+        assert_eq!(
+            kernel.cron_probe_step(&changed).await.unwrap(),
+            ProbeDecision::Wake {
+                items: vec![serde_json::json!({"id":"c","n":1})]
+            }
+        );
+        let (seen, _) = kernel.cron_scheduler.probe_state(job_id).unwrap();
+        assert_eq!(seen, vec!["a", "b", "c"]);
+
+        kernel.shutdown();
+    }
+
+    // A probe's own env is used only when the job is kernel-created
+    // (trusted); otherwise sources outside the agent's env fail the run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_probe_env_requires_trust_or_agent_env() {
+        let (_tmp, kernel) = probe_test_kernel("openfang-probe-env");
+        let agent_id = kernel
+            .spawn_agent(test_manifest("probe-env-agent", "probe env test", vec![]))
+            .expect("spawn agent");
+
+        let script = r#"printf '[{"id":"%s"}]' "$PROBE_HOME""#;
+        let job_id = kernel
+            .cron_scheduler
+            .add_job(
+                probe_job(agent_id, &["sh", "-c", script], &["PROBE_HOME=HOME"]),
+                false,
+            )
+            .unwrap();
+        let job = kernel.cron_scheduler.get_job(job_id).unwrap();
+
+        let err = kernel.cron_probe_step(&job).await.unwrap_err();
+        assert!(err.contains("HOME"), "{err}");
+        assert_eq!(
+            kernel
+                .cron_scheduler
+                .get_meta(job_id)
+                .unwrap()
+                .consecutive_errors,
+            1
+        );
+
+        kernel.cron_scheduler.set_probe_env_trusted(job_id, true);
+        match kernel.cron_probe_step(&job).await.unwrap() {
+            ProbeDecision::Seed { ids } => {
+                assert_eq!(ids, vec![std::env::var("HOME").unwrap()]);
+            }
+            other => panic!("expected seed, got {other:?}"),
+        }
+
+        kernel.shutdown();
+    }
+
+    // Agent-created probes may only list env sources the agent already has.
+    #[tokio::test]
+    async fn test_cron_create_probe_rejects_disallowed_env() {
+        let (_tmp, kernel) = probe_test_kernel("openfang-probe-create");
+        let mut manifest = test_manifest("probe-create-agent", "probe create test", vec![]);
+        manifest.metadata.insert(
+            "hand_allowed_env".to_string(),
+            serde_json::json!(["MY_TOKEN"]),
+        );
+        let agent_id = kernel.spawn_agent(manifest).expect("spawn agent");
+        let job_json = |env: serde_json::Value| {
+            serde_json::json!({
+                "name": "probe job",
+                "schedule": {"kind": "every", "every_secs": 60},
+                "action": {
+                    "kind": "probe",
+                    "source": {"type": "http", "url": "https://example.com/items.json"},
+                    "message": "{{items}}",
+                    "env": env,
+                },
+            })
+        };
+
+        let err = KernelHandle::cron_create(
+            kernel.as_ref(),
+            &agent_id.to_string(),
+            job_json(serde_json::json!(["GH_TOKEN=OTHER_SECRET"])),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("OTHER_SECRET"), "{err}");
+        assert!(kernel.cron_scheduler.list_jobs(agent_id).is_empty());
+
+        KernelHandle::cron_create(
+            kernel.as_ref(),
+            &agent_id.to_string(),
+            job_json(serde_json::json!(["GH_TOKEN=MY_TOKEN"])),
+        )
+        .await
+        .expect("allowed env source is accepted");
+        assert_eq!(kernel.cron_scheduler.list_jobs(agent_id).len(), 1);
+
+        kernel.shutdown();
+    }
+
+    // D2: agents can create only HTTP probes; the operator API may create
+    // command probes, which are never env-trusted.
+    #[tokio::test]
+    async fn test_cron_create_command_probe_agent_rejected_operator_untrusted() {
+        let (_tmp, kernel) = probe_test_kernel("openfang-probe-command-create");
+        let agent_id = kernel
+            .spawn_agent(test_manifest("probe-cmd-agent", "probe cmd test", vec![]))
+            .expect("spawn agent");
+        let job_json = serde_json::json!({
+            "name": "command probe",
+            "schedule": {"kind": "every", "every_secs": 60},
+            "action": {
+                "kind": "probe",
+                "source": {"type": "command", "argv": ["true"]},
+                "message": "{{items}}",
+            },
+        });
+
+        let err =
+            KernelHandle::cron_create(kernel.as_ref(), &agent_id.to_string(), job_json.clone())
+                .await
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "agents can only create http probes; command probes come from hand [[watches]]"
+        );
+        assert!(kernel.cron_scheduler.list_jobs(agent_id).is_empty());
+
+        kernel
+            .operator_cron_create(&agent_id.to_string(), job_json)
+            .expect("operator may create a command probe");
+        let jobs = kernel.cron_scheduler.list_jobs(agent_id);
+        assert_eq!(jobs.len(), 1);
+        let meta = kernel.cron_scheduler.get_meta(jobs[0].id).unwrap();
+        assert!(!meta.probe_env_trusted, "operator jobs are never trusted");
+
+        kernel.shutdown();
+    }
+
+    // M2: a probe run is skipped, without recording anything, while another
+    // run of the same job is in flight (manual runs included).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_probe_run_skipped_while_in_flight() {
+        let (_tmp, kernel) = probe_test_kernel("openfang-probe-inflight");
+        let agent_id = kernel
+            .spawn_agent(test_manifest("probe-inflight-agent", "probe test", vec![]))
+            .expect("spawn agent");
+        let job_id = kernel
+            .cron_scheduler
+            .add_job(
+                probe_job(agent_id, &["printf", "%s", r#"[{"id":"a"}]"#], &[]),
+                false,
+            )
+            .unwrap();
+        let job = kernel.cron_scheduler.get_job(job_id).unwrap();
+
+        kernel.probes_in_flight.insert(job_id);
+        let outcome = kernel.cron_run_job(&job).await.unwrap();
+        assert_eq!(outcome, "probe already running");
+        assert!(
+            kernel.probes_in_flight.contains(&job_id),
+            "a skipped run must not clear the running run's mark"
+        );
+        let meta = kernel.cron_scheduler.get_meta(job_id).unwrap();
+        assert!(meta.last_status.is_none());
+        assert_eq!(
+            kernel.cron_scheduler.probe_state(job_id),
+            Some((vec![], false))
+        );
+
+        kernel.probes_in_flight.remove(&job_id);
+        let outcome = kernel.cron_run_job(&job).await.unwrap();
+        assert!(outcome.contains("seeded"), "{outcome}");
+        assert!(
+            !kernel.probes_in_flight.contains(&job_id),
+            "guard released after the run"
+        );
+
+        kernel.shutdown();
+    }
+
+    // A probe run stays in flight through its wake turn: while the turn
+    // waits for the agent, further runs of the job (ticks or manual runs)
+    // are skipped, record nothing and leave the mark in place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_probe_wake_turn_keeps_run_in_flight() {
+        let (_tmp, kernel) = probe_test_kernel("openfang-probe-inflight-wake");
+        let agent_id = kernel
+            .spawn_agent(test_manifest("probe-wake-agent", "probe test", vec![]))
+            .expect("spawn agent");
+        let job_id = kernel
+            .cron_scheduler
+            .add_job(
+                probe_job(agent_id, &["printf", "%s", r#"[{"id":"a"}]"#], &[]),
+                false,
+            )
+            .unwrap();
+        // Seeded with nothing seen, so the next run wakes the agent for "a".
+        kernel.cron_scheduler.record_probe_items(job_id, &[], true);
+        let job = kernel.cron_scheduler.get_job(job_id).unwrap();
+
+        // Hold the agent's message lock: the wake turn blocks at the
+        // agent-turn step until the test aborts the run.
+        let agent_lock = kernel.agent_msg_lock(agent_id).lock_owned().await;
+        let first = tokio::spawn({
+            let kernel = Arc::clone(&kernel);
+            let job = job.clone();
+            async move { kernel.cron_run_job(&job).await }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while kernel.cron_scheduler.probe_state(job_id) != Some((vec!["a".to_string()], true)) {
+            assert!(std::time::Instant::now() < deadline, "first run never woke");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Let the first run reach the agent-turn step.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!first.is_finished(), "wake turn waits for the agent");
+        assert!(kernel.probes_in_flight.contains(&job_id));
+
+        for _ in 0..2 {
+            let outcome = kernel.cron_run_job(&job).await.unwrap();
+            assert_eq!(outcome, "probe already running");
+            assert!(
+                kernel.probes_in_flight.contains(&job_id),
+                "a skipped run must not clear the running run's mark"
+            );
+        }
+        let meta = kernel.cron_scheduler.get_meta(job_id).unwrap();
+        assert!(meta.last_status.is_none(), "skipped runs record nothing");
+        assert_eq!(
+            kernel.cron_scheduler.probe_state(job_id),
+            Some((vec!["a".to_string()], true))
+        );
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            !kernel.probes_in_flight.contains(&job_id),
+            "mark cleared when the run is cancelled"
+        );
+        drop(agent_lock);
+
+        kernel.shutdown();
+    }
+
+    // Isolation: a trusted probe runs in <home>/probes/<job_id> (mode 0700).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_trusted_probe_runs_in_isolated_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, kernel) = probe_test_kernel("openfang-probe-isolated");
+        let agent_id = kernel
+            .spawn_agent(test_manifest("probe-iso-agent", "probe test", vec![]))
+            .expect("spawn agent");
+        let script = r#"printf '[{"id":"%s"}]' "$(pwd -P)""#;
+        let job_id = kernel
+            .cron_scheduler
+            .add_job(probe_job(agent_id, &["sh", "-c", script], &[]), false)
+            .unwrap();
+        kernel.cron_scheduler.set_probe_env_trusted(job_id, true);
+        let job = kernel.cron_scheduler.get_job(job_id).unwrap();
+
+        let dir = kernel
+            .config
+            .home_dir
+            .join("probes")
+            .join(job_id.to_string());
+        match kernel.cron_probe_step(&job).await.unwrap() {
+            ProbeDecision::Seed { ids } => {
+                let expected = dir.canonicalize().unwrap();
+                assert_eq!(ids, vec![expected.to_string_lossy().to_string()]);
+            }
+            other => panic!("expected seed, got {other:?}"),
+        }
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
 
         kernel.shutdown();
     }

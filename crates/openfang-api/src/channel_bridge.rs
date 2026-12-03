@@ -587,6 +587,8 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
                     0 => format!("No job found matching '{prefix}'."),
                     1 => {
                         let j = matched[0];
+                        let id_str = j.id.0.to_string();
+                        let id_short = safe_truncate_str(&id_str, 8);
                         let message = match &j.action {
                             openfang_types::scheduler::CronAction::AgentTurn {
                                 message, ..
@@ -607,11 +609,26 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
                                         .unwrap_or_default()
                                 )
                             }
+                            openfang_types::scheduler::CronAction::Probe { .. } => {
+                                // Run probes through the same kernel entry point
+                                // as the REST "run now" route.
+                                let job = match self.kernel.cron_scheduler.try_claim_for_run(j.id) {
+                                    Ok(job) => job,
+                                    Err(openfang_kernel::cron::ClaimError::NotFound) => {
+                                        return format!("No job found matching '{prefix}'.");
+                                    }
+                                    Err(openfang_kernel::cron::ClaimError::Disabled) => {
+                                        return format!("Job [{id_short}] is disabled.");
+                                    }
+                                };
+                                return match self.kernel.cron_run_job(&job).await {
+                                    Ok(result) => format!("Job [{id_short}] ran:\n{result}"),
+                                    Err(e) => format!("Failed to run job: {e}"),
+                                };
+                            }
                         };
                         match self.kernel.send_message(j.agent_id, &message).await {
                             Ok(result) => {
-                                let id_str = j.id.0.to_string();
-                                let id_short = safe_truncate_str(&id_str, 8);
                                 format!("Job [{id_short}] ran:\n{}", result.response)
                             }
                             Err(e) => format!("Failed to run job: {e}"),

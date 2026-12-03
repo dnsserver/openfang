@@ -9156,6 +9156,7 @@ fn cron_job_to_schedule_view(
         CronAction::AgentTurn { message, .. } => message.clone(),
         CronAction::SystemEvent { text } => text.clone(),
         CronAction::WorkflowRun { workflow_id, .. } => format!("workflow:{workflow_id}"),
+        CronAction::Probe { source, .. } => format!("probe:{}", source.describe()),
     };
     let meta = kernel.cron_scheduler.get_meta(job.id);
     let last_status = meta.as_ref().and_then(|m| m.last_status.clone());
@@ -9163,7 +9164,7 @@ fn cron_job_to_schedule_view(
     let delivery_targets = serde_json::to_value(&job.delivery_targets)
         .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
 
-    serde_json::json!({
+    let mut view = serde_json::json!({
         "id": job.id.to_string(),
         "name": job.name,
         "cron": cron,
@@ -9175,7 +9176,13 @@ fn cron_job_to_schedule_view(
         "next_run": job.next_run.map(|t| t.to_rfc3339()),
         "last_status": last_status,
         "delivery_targets": delivery_targets,
-    })
+    });
+    if matches!(job.action, CronAction::Probe { .. }) {
+        view["probe_seen_count"] =
+            serde_json::json!(meta.as_ref().map_or(0, |m| m.probe_seen.len()));
+        view["probe_seeded"] = serde_json::json!(meta.as_ref().is_some_and(|m| m.probe_seeded));
+    }
+    view
 }
 
 /// GET /api/schedules — List all scheduled jobs from the cron scheduler.
@@ -9312,8 +9319,7 @@ pub async fn create_schedule(
 
     match state
         .kernel
-        .cron_create(&target_agent.to_string(), job_json)
-        .await
+        .operator_cron_create(&target_agent.to_string(), job_json)
     {
         Ok(resp) => {
             let job_id = serde_json::from_str::<serde_json::Value>(&resp)
@@ -9475,6 +9481,7 @@ pub async fn delete_schedule(
     let cj_id = openfang_types::scheduler::CronJobId(uuid);
     match state.kernel.cron_scheduler.remove_job(cj_id) {
         Ok(_) => {
+            state.kernel.prune_probe_etags();
             let _ = state.kernel.cron_scheduler.persist();
             (
                 StatusCode::OK,
@@ -11354,7 +11361,7 @@ pub async fn create_cron_job(
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let agent_id = body["agent_id"].as_str().unwrap_or("");
-    match state.kernel.cron_create(agent_id, body.clone()).await {
+    match state.kernel.operator_cron_create(agent_id, body.clone()) {
         Ok(result) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"result": result})),
@@ -11376,6 +11383,7 @@ pub async fn delete_cron_job(
             let job_id = openfang_types::scheduler::CronJobId(uuid);
             match state.kernel.cron_scheduler.remove_job(job_id) {
                 Ok(_) => {
+                    state.kernel.prune_probe_etags();
                     let _ = state.kernel.cron_scheduler.persist();
                     (
                         StatusCode::OK,

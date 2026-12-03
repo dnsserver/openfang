@@ -1073,7 +1073,7 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "action": {
                         "type": "object",
-                        "description": "Action: {\"kind\":\"system_event\",\"text\":\"...\"} or {\"kind\":\"agent_turn\",\"message\":\"...\",\"timeout_secs\":300,\"fresh_session\":false}. Set fresh_session to true to run each agent_turn in its own per-job session that is cleared before every run (no prior conversation history), leaving your main conversation untouched. Default: false"
+                        "description": "Action: {\"kind\":\"system_event\",\"text\":\"...\"} or {\"kind\":\"agent_turn\",\"message\":\"...\",\"timeout_secs\":300,\"fresh_session\":false}. Set fresh_session to true to run each agent_turn in its own per-job session that is cleared before every run (no prior conversation history), leaving your main conversation untouched. Default: false. Or a probe (LLM-free polling): {\"kind\":\"probe\",\"source\":{\"type\":\"http\",\"url\":\"https://example.com/items.json\",\"headers\":{}},\"message\":\"{{count}} new items: {{items}}\"}. A probe runs an HTTP GET on each tick, with no LLM. You can create only http probes; command probes come from hand [[watches]] and are rejected here. Its output must be a JSON array of objects with a string \"id\"; you are woken (fresh_session, default true) only when ids appear that were not seen before, with {{items}} = the new items and {{count}} = their number. The first run only records ids unless wake_on_first is true. env may list only variables you already have in your own environment."
                     },
                     "delivery": {
                         "type": "object",

@@ -192,7 +192,7 @@ fn is_html(content_type: &str, body: &str) -> bool {
 /// (`"10.0.0.0/8"`).
 ///
 /// **Cloud metadata endpoints are NEVER allowed regardless of the allowlist.**
-pub(crate) fn check_ssrf(url: &str, allowed_hosts: &[String]) -> Result<(), String> {
+pub fn check_ssrf(url: &str, allowed_hosts: &[String]) -> Result<(), String> {
     // Only allow http:// and https:// schemes
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("Only http:// and https:// URLs are allowed".to_string());

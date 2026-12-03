@@ -6,6 +6,7 @@
 use crate::agent::AgentId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Maximum number of scheduled jobs per agent.
@@ -37,6 +38,18 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 
 /// Maximum webhook URL length.
 const MAX_WEBHOOK_URL_LEN: usize = 2048;
+
+/// Maximum number of probe argv items.
+const MAX_PROBE_ARGV_ITEMS: usize = 64;
+
+/// Maximum length of a single probe argv item (chars).
+const MAX_PROBE_ARG_LEN: usize = 4096;
+
+/// Maximum number of probe env entries.
+const MAX_PROBE_ENV_ENTRIES: usize = 16;
+
+/// Maximum length of a probe env var name.
+const MAX_PROBE_ENV_NAME_LEN: usize = 64;
 
 // ---------------------------------------------------------------------------
 // CronJobId
@@ -136,6 +149,95 @@ pub enum CronAction {
         /// Timeout in seconds (10..=3600, default: 120).
         timeout_secs: Option<u64>,
     },
+    /// Run an LLM-free probe (command or HTTP GET). When its JSON output
+    /// contains items with unseen ids, wake the owning agent with an agent
+    /// turn built from `message`.
+    Probe {
+        /// What to run.
+        source: ProbeSource,
+        /// Agent-turn message template. `{{items}}` is replaced by the JSON
+        /// array of new items, `{{count}}` by their number.
+        message: String,
+        /// Extra env var entries the probe may read: `NAME` or
+        /// `TARGET=SOURCE` (see [`parse_probe_env_entry`]).
+        #[serde(default)]
+        env: Vec<String>,
+        /// Run the wake turn in a dedicated per-job session (default: true).
+        #[serde(default = "default_true")]
+        fresh_session: bool,
+        /// Agent-turn timeout in seconds (10..=600).
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        /// When false, the first successful run only records ids (seeds)
+        /// and does not wake the agent.
+        #[serde(default)]
+        wake_on_first: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Where a probe gets its items from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProbeSource {
+    /// Run a program directly (no shell); `argv[0]` is the program.
+    Command {
+        /// Program and arguments.
+        argv: Vec<String>,
+    },
+    /// HTTP GET a URL.
+    Http {
+        /// `http://` or `https://` URL.
+        url: String,
+        /// Request headers. Values may contain `${ENV_NAME}`, expanded only
+        /// for names listed in the probe's `env`.
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+impl ProbeSource {
+    /// Short human-readable description: `command:<argv[0]>` or `http:<host>`.
+    pub fn describe(&self) -> String {
+        match self {
+            ProbeSource::Command { argv } => {
+                format!("command:{}", argv.first().map(String::as_str).unwrap_or(""))
+            }
+            ProbeSource::Http { url, .. } => {
+                let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                let host = authority.rsplit('@').next().unwrap_or(authority);
+                format!("http:{host}")
+            }
+        }
+    }
+}
+
+/// Parse a probe `env` entry into `(target, source)`.
+///
+/// `NAME` yields `(NAME, NAME)`; `TARGET=SOURCE` yields `(TARGET, SOURCE)`:
+/// the probe sees `TARGET` set to the daemon's value of `SOURCE`. Both names
+/// must match `^[A-Z][A-Z0-9_]{0,63}$`.
+pub fn parse_probe_env_entry(entry: &str) -> Result<(&str, &str), String> {
+    let (target, source) = entry.split_once('=').unwrap_or((entry, entry));
+    for name in [target, source] {
+        if !is_valid_env_name(name) {
+            return Err(format!(
+                "invalid probe env entry \"{entry}\": names must match ^[A-Z][A-Z0-9_]{{0,63}}$"
+            ));
+        }
+    }
+    Ok((target, source))
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_uppercase())
+        && name.len() <= MAX_PROBE_ENV_NAME_LEN
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 // ---------------------------------------------------------------------------
@@ -351,18 +453,60 @@ impl CronJob {
                         message.len()
                     ));
                 }
-                if let Some(t) = timeout_secs {
-                    if *t < MIN_TIMEOUT_SECS {
-                        return Err(format!(
-                            "timeout_secs too small ({t}, min {MIN_TIMEOUT_SECS})"
-                        ));
+                validate_turn_timeout(*timeout_secs)?;
+            }
+            CronAction::Probe {
+                source,
+                message,
+                env,
+                timeout_secs,
+                ..
+            } => {
+                match source {
+                    ProbeSource::Command { argv } => {
+                        if argv.is_empty() {
+                            return Err("probe argv must not be empty".into());
+                        }
+                        if argv.len() > MAX_PROBE_ARGV_ITEMS {
+                            return Err(format!(
+                                "probe argv has too many items ({}, max {MAX_PROBE_ARGV_ITEMS})",
+                                argv.len()
+                            ));
+                        }
+                        if let Some(arg) =
+                            argv.iter().find(|a| a.chars().count() > MAX_PROBE_ARG_LEN)
+                        {
+                            return Err(format!(
+                                "probe argv item too long ({} chars, max {MAX_PROBE_ARG_LEN})",
+                                arg.chars().count()
+                            ));
+                        }
                     }
-                    if *t > MAX_TIMEOUT_SECS {
-                        return Err(format!(
-                            "timeout_secs too large ({t}, max {MAX_TIMEOUT_SECS})"
-                        ));
+                    ProbeSource::Http { url, .. } => {
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            return Err("probe URL must start with http:// or https://".into());
+                        }
                     }
                 }
+                if message.is_empty() {
+                    return Err("probe message must not be empty".into());
+                }
+                if message.len() > MAX_TURN_MESSAGE_LEN {
+                    return Err(format!(
+                        "probe message too long ({} chars, max {MAX_TURN_MESSAGE_LEN})",
+                        message.len()
+                    ));
+                }
+                if env.len() > MAX_PROBE_ENV_ENTRIES {
+                    return Err(format!(
+                        "probe env has too many entries ({}, max {MAX_PROBE_ENV_ENTRIES})",
+                        env.len()
+                    ));
+                }
+                for entry in env {
+                    parse_probe_env_entry(entry)?;
+                }
+                validate_turn_timeout(*timeout_secs)?;
             }
             CronAction::WorkflowRun {
                 workflow_id,
@@ -421,6 +565,23 @@ impl CronJob {
         }
         Ok(())
     }
+}
+
+/// Check an agent-turn timeout (shared by `AgentTurn` and `Probe`).
+fn validate_turn_timeout(timeout_secs: Option<u64>) -> Result<(), String> {
+    if let Some(t) = timeout_secs {
+        if t < MIN_TIMEOUT_SECS {
+            return Err(format!(
+                "timeout_secs too small ({t}, min {MIN_TIMEOUT_SECS})"
+            ));
+        }
+        if t > MAX_TIMEOUT_SECS {
+            return Err(format!(
+                "timeout_secs too large ({t}, max {MAX_TIMEOUT_SECS})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,6 +1235,166 @@ mod tests {
             timeout_secs: None,
         };
         assert!(job.validate(0).is_ok());
+    }
+
+    // -- Action: Probe --
+
+    fn probe_action(source: ProbeSource) -> CronAction {
+        CronAction::Probe {
+            source,
+            message: "New: {{count}} {{items}}".into(),
+            env: vec!["GH_TOKEN=GH_NOTIFY_TOKEN".into()],
+            fresh_session: true,
+            timeout_secs: Some(300),
+            wake_on_first: false,
+        }
+    }
+
+    fn command_source() -> ProbeSource {
+        ProbeSource::Command {
+            argv: vec!["gh".into(), "api".into(), "notifications".into()],
+        }
+    }
+
+    #[test]
+    fn serde_probe_command_round_trip() {
+        let mut job = valid_job();
+        job.action = probe_action(command_source());
+        let json = serde_json::to_string(&job).unwrap();
+        assert!(json.contains("\"kind\":\"probe\""), "{json}");
+        assert!(json.contains("\"type\":\"command\""), "{json}");
+        let back: CronJob = serde_json::from_str(&json).unwrap();
+        match back.action {
+            CronAction::Probe {
+                source,
+                message,
+                env,
+                fresh_session,
+                timeout_secs,
+                wake_on_first,
+            } => {
+                assert_eq!(source, command_source());
+                assert_eq!(message, "New: {{count}} {{items}}");
+                assert_eq!(env, vec!["GH_TOKEN=GH_NOTIFY_TOKEN".to_string()]);
+                assert!(fresh_session);
+                assert_eq!(timeout_secs, Some(300));
+                assert!(!wake_on_first);
+            }
+            other => panic!("expected Probe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serde_probe_http_round_trip() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer ${GH_TOKEN}".to_string(),
+        );
+        let source = ProbeSource::Http {
+            url: "https://api.github.com/notifications".into(),
+            headers,
+        };
+        let action = probe_action(source.clone());
+        let json = serde_json::to_string(&action).unwrap();
+        assert!(json.contains("\"type\":\"http\""), "{json}");
+        match serde_json::from_str::<CronAction>(&json).unwrap() {
+            CronAction::Probe { source: back, .. } => assert_eq!(back, source),
+            other => panic!("expected Probe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serde_probe_defaults() {
+        let json =
+            r#"{"kind":"probe","source":{"type":"http","url":"https://x.com/a"},"message":"hi"}"#;
+        match serde_json::from_str::<CronAction>(json).unwrap() {
+            CronAction::Probe {
+                source,
+                env,
+                fresh_session,
+                timeout_secs,
+                wake_on_first,
+                ..
+            } => {
+                assert!(fresh_session);
+                assert!(!wake_on_first);
+                assert!(env.is_empty());
+                assert_eq!(timeout_secs, None);
+                match source {
+                    ProbeSource::Http { headers, .. } => assert!(headers.is_empty()),
+                    other => panic!("expected Http, got {other:?}"),
+                }
+            }
+            other => panic!("expected Probe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_valid_ok() {
+        let mut job = valid_job();
+        job.action = probe_action(command_source());
+        assert!(job.validate(0).is_ok());
+    }
+
+    #[test]
+    fn probe_empty_argv_rejected() {
+        let mut job = valid_job();
+        job.action = probe_action(ProbeSource::Command { argv: Vec::new() });
+        let err = job.validate(0).unwrap_err();
+        assert!(err.contains("argv must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn probe_bad_url_scheme_rejected() {
+        let mut job = valid_job();
+        job.action = probe_action(ProbeSource::Http {
+            url: "ftp://example.com/feed".into(),
+            headers: BTreeMap::new(),
+        });
+        let err = job.validate(0).unwrap_err();
+        assert!(err.contains("http://"), "{err}");
+    }
+
+    #[test]
+    fn probe_bad_env_name_rejected() {
+        for bad in ["gh_token", "1TOKEN", "GH-TOKEN", "GH_TOKEN=gh", "=X", ""] {
+            let mut job = valid_job();
+            job.action = CronAction::Probe {
+                source: command_source(),
+                message: "hi".into(),
+                env: vec![bad.into()],
+                fresh_session: true,
+                timeout_secs: None,
+                wake_on_first: false,
+            };
+            let err = job.validate(0).unwrap_err();
+            assert!(err.contains("invalid probe env entry"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_probe_env_entry_forms() {
+        assert_eq!(
+            parse_probe_env_entry("GH_TOKEN=GH_NOTIFY_TOKEN").unwrap(),
+            ("GH_TOKEN", "GH_NOTIFY_TOKEN")
+        );
+        assert_eq!(
+            parse_probe_env_entry("GH_TOKEN").unwrap(),
+            ("GH_TOKEN", "GH_TOKEN")
+        );
+        assert!(parse_probe_env_entry(&format!("A{}", "B".repeat(63))).is_ok());
+        assert!(parse_probe_env_entry(&format!("A{}", "B".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn probe_source_describe() {
+        assert_eq!(command_source().describe(), "command:gh");
+        let http = ProbeSource::Http {
+            url: "https://user@api.github.com:443/notifications?all=1".into(),
+            headers: BTreeMap::new(),
+        };
+        assert_eq!(http.describe(), "http:api.github.com:443");
     }
 
     #[test]
