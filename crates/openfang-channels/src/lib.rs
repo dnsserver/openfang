@@ -15,6 +15,7 @@ pub mod rocketchat;
 pub mod router;
 pub mod signal;
 pub mod slack;
+pub mod slack_normalize;
 pub mod teams;
 pub mod telegram;
 pub mod twitch;

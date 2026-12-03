@@ -3,6 +3,7 @@
 //! Uses Slack Socket Mode WebSocket (app token) for receiving events and the
 //! Web API (bot token) for sending responses. No external Slack crate.
 
+use crate::slack_normalize::{conversation_kind, message_thread_ts, message_ts, ts_to_datetime};
 use crate::types::{
     split_message, ChannelAdapter, ChannelContent, ChannelMessage, ChannelType, ChannelUser,
     HomeTabSnapshot,
@@ -11,6 +12,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
 use futures::{SinkExt, Stream, StreamExt};
+use openfang_types::slack_archive::ConversationKind;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -848,16 +850,13 @@ async fn parse_slack_event(
 
     // Handle message_changed subtype: extract inner message
     let subtype = event["subtype"].as_str();
-    let (msg_data, is_edit) = match subtype {
+    let msg_data = match subtype {
         Some("message_changed") => {
             // Edited messages have the new content in event.message
-            match event.get("message") {
-                Some(inner) => (inner, true),
-                None => return None,
-            }
+            event.get("message")?
         }
         Some(_) => return None, // Skip other subtypes (joins, leaves, etc.)
-        None => (event, false),
+        None => event,
     };
 
     // Filter out bot's own messages
@@ -885,21 +884,12 @@ async fn parse_slack_event(
         return None;
     }
 
-    let ts = if is_edit {
-        msg_data["ts"]
-            .as_str()
-            .unwrap_or(event["ts"].as_str().unwrap_or("0"))
-    } else {
-        event["ts"].as_str().unwrap_or("0")
-    };
+    // For edits `msg_data` is the inner message (its ts wins over the event's);
+    // otherwise `msg_data` is the event itself.
+    let ts = message_ts(msg_data, event).unwrap_or("0");
 
     // Parse timestamp (Slack uses epoch.microseconds format)
-    let timestamp = ts
-        .split('.')
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
-        .unwrap_or_else(chrono::Utc::now);
+    let timestamp = ts_to_datetime(ts);
 
     // Parse commands (messages starting with /)
     let content = if text.starts_with('/') {
@@ -920,9 +910,7 @@ async fn parse_slack_event(
 
     // Extract thread_id: threaded replies have `thread_ts`, top-level messages
     // use their own `ts` so the reply will start a thread under the original.
-    let thread_id = msg_data["thread_ts"]
-        .as_str()
-        .or_else(|| event["thread_ts"].as_str())
+    let thread_id = message_thread_ts(msg_data, event)
         .map(|s| s.to_string())
         .or_else(|| Some(ts.to_string()));
 
@@ -936,9 +924,7 @@ async fn parse_slack_event(
     }
 
     // Determine the real thread_ts from the event (None for top-level messages).
-    let real_thread_ts = msg_data["thread_ts"]
-        .as_str()
-        .or_else(|| event["thread_ts"].as_str());
+    let real_thread_ts = message_thread_ts(msg_data, event);
 
     let mut explicitly_mentioned = false;
     if let Some(ref bid) = *bot_user_id.read().await {
@@ -974,10 +960,8 @@ async fn parse_slack_event(
     // Getting this wrong routes DMs through `group_policy` (which defaults
     // to mention-only) instead of `dm_policy`, silently dropping every DM
     // that doesn't @-mention the bot.
-    let is_group = match event["channel_type"].as_str() {
-        Some(ct) => ct != "im",
-        None => !channel.starts_with('D'),
-    };
+    let is_group =
+        conversation_kind(event["channel_type"].as_str(), channel) != ConversationKind::Im;
 
     Some(ChannelMessage {
         channel: ChannelType::Slack,
