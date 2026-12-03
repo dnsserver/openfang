@@ -8,20 +8,21 @@
 //!   applies message events to the store as they happen;
 //! - the **catch-up loop**, which uses the Web API (user token) to discover
 //!   conversations and fetch the history missed while the daemon was down,
-//!   re-discovers conversations every [`DISCOVERY_INTERVAL`] (catching up only
-//!   newly joined ones) and prunes old messages every [`PRUNE_INTERVAL`].
+//!   re-discovers conversations every [`DISCOVERY_INTERVAL`] (catching up
+//!   every conversation not yet caught up: newly joined ones and earlier
+//!   failures) and prunes old messages every [`PRUNE_INTERVAL`].
 //!
 //! Each conversation's cursor is the newest Slack `ts` archived for it; it
 //! only ever moves forward. Catch-up re-reads [`THREAD_LOOKBACK_DAYS`] days
 //! before the cursor so that new replies in recent threads are picked up.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use openfang_channels::slack_api::SlackWebClient;
+use openfang_channels::slack_api::{SlackApiError, SlackWebClient};
 use openfang_channels::slack_normalize::{
     conversation_from_raw, normalize_event, normalize_message,
 };
@@ -71,21 +72,25 @@ pub async fn start(
     };
 
     let Some(user_token) = user_token else {
-        return fail(missing_credential(&config.user_token_env));
+        return fail(missing_credential(&config.user_token_env, &home_dir));
     };
     let Some(app_token) = app_token else {
-        return fail(missing_credential(&config.app_token_env));
+        return fail(missing_credential(&config.app_token_env, &home_dir));
     };
 
-    // Validate the user token first, so an invalid token leaves no database behind.
+    // Validate both tokens first, so an invalid token leaves no database behind.
     let client = Arc::new(SlackWebClient::new(user_token));
     let auth = match client.auth_test().await {
         Ok(auth) => auth,
         Err(e) => {
+            let reason = match e {
+                SlackApiError::Api { code, .. } => code,
+                other => other.to_string(),
+            };
             return fail(format!(
-                "Slack archive: auth.test failed for {}: {e}",
+                "Slack archive: auth.test failed for {}: {reason}",
                 config.user_token_env
-            ))
+            ));
         }
     };
     info!(
@@ -93,6 +98,13 @@ pub async fn start(
         team_id = %auth.team_id,
         "Slack archive: authenticated as workspace user"
     );
+
+    if let Err(reason) = check_app_token(&app_token).await {
+        return fail(format!(
+            "Slack archive: apps.connections.open failed for {}: {reason}",
+            config.app_token_env
+        ));
+    }
 
     let exclude: HashSet<String> = config.exclude_channels.iter().cloned().collect();
     let store = match open_store(&config, &home_dir, exclude.clone()) {
@@ -115,21 +127,48 @@ pub async fn start(
         retention_days: i64::from(config.retention_days),
         self_user_id: auth.user_id,
         cursor_lock: Mutex::new(()),
+        caught_up: Mutex::new(HashSet::new()),
     });
 
     ctx.sync_users().await;
 
-    // Taken before live events start moving cursors, so the initial catch-up
-    // covers everything missed while the daemon was down.
-    let startup_cursors = ctx.cursor_snapshot();
-
     tokio::spawn(run_live_consumer(ctx.clone(), app_token, shutdown.clone()));
-    tokio::spawn(run_catch_up_loop(ctx, startup_cursors, shutdown));
+    tokio::spawn(run_catch_up_loop(ctx, shutdown));
 }
 
 /// Error message for a credential that is not set.
-fn missing_credential(name: &str) -> String {
-    format!("Slack archive: credential {name} is not set (vault, ~/.openfang/.env or environment)")
+fn missing_credential(name: &str, home_dir: &Path) -> String {
+    format!(
+        "Slack archive: credential {name} is not set (vault, {} or environment)",
+        home_dir.join(".env").display()
+    )
+}
+
+/// Check the app-level token by calling `apps.connections.open` once.
+///
+/// The returned Socket Mode URL is discarded (it carries a ticket and must not
+/// be logged). The error is Slack's error code or the transport/decode error.
+async fn check_app_token(app_token: &str) -> Result<(), String> {
+    let resp: Value = reqwest::Client::new()
+        .post(format!("{SLACK_API_BASE}/apps.connections.open"))
+        .header("Authorization", format!("Bearer {app_token}"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if resp["ok"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(resp["error"]
+            .as_str()
+            .unwrap_or("unknown error")
+            .to_string())
+    }
 }
 
 /// Open the archive store at the configured path, creating its directory.
@@ -170,6 +209,9 @@ struct SyncContext {
     self_user_id: String,
     /// Serializes the cursor read-compare-write of the live and catch-up tasks.
     cursor_lock: Mutex<()>,
+    /// Conversations whose catch-up has completed successfully since startup.
+    /// Live events only advance the cursor of these.
+    caught_up: Mutex<HashSet<String>>,
 }
 
 impl SyncContext {
@@ -227,32 +269,21 @@ impl SyncContext {
         Some(ids)
     }
 
-    /// The stored cursor of a conversation, or None (also on read errors).
-    fn cursor(&self, conversation_id: &str) -> Option<String> {
-        match self.store().cursor(conversation_id) {
-            Ok(cursor) => cursor,
-            Err(e) => {
-                self.report_error(format!(
-                    "Slack archive: failed to read cursor of {conversation_id}: {e}"
-                ));
-                None
-            }
-        }
+    /// True if the conversation has been caught up since startup.
+    fn is_caught_up(&self, conversation_id: &str) -> bool {
+        // A poisoned lock only means a holder panicked; the set is still usable.
+        self.caught_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(conversation_id)
     }
 
-    /// The current cursor of every known conversation.
-    fn cursor_snapshot(&self) -> HashMap<String, String> {
-        let conversations = match self.store().list_conversations() {
-            Ok(conversations) => conversations,
-            Err(e) => {
-                self.report_error(format!("Slack archive: failed to list conversations: {e}"));
-                return HashMap::new();
-            }
-        };
-        conversations
-            .into_iter()
-            .filter_map(|c| self.cursor(&c.id).map(|cursor| (c.id, cursor)))
-            .collect()
+    /// Record that the conversation has been caught up.
+    fn mark_caught_up(&self, conversation_id: &str) {
+        self.caught_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(conversation_id.to_string());
     }
 
     /// Move a conversation's cursor to `ts` if that is newer than the stored
@@ -309,7 +340,11 @@ impl SyncContext {
             let conversation_id = conversation_id.to_string();
             if let Some(ts) = self.apply(&archive_event) {
                 self.archive.record_event();
-                self.advance_cursor(&conversation_id, &ts);
+                // Until its catch-up has run, a conversation keeps its old
+                // cursor so that catch-up starts from there.
+                if self.is_caught_up(&conversation_id) {
+                    self.advance_cursor(&conversation_id, &ts);
+                }
             }
         }
     }
@@ -324,7 +359,9 @@ impl SyncContext {
         let now = chrono::Utc::now().timestamp();
         let backfill_floor = now - self.backfill_days * SECS_PER_DAY;
         let oldest = start_cursor.and_then(ts_to_unix).unwrap_or(backfill_floor);
-        let history_from = (oldest - THREAD_LOOKBACK_DAYS * SECS_PER_DAY).max(backfill_floor);
+        let history_from = oldest
+            .saturating_sub(THREAD_LOOKBACK_DAYS * SECS_PER_DAY)
+            .max(backfill_floor);
         let oldest_str = oldest.to_string();
 
         let messages = self
@@ -376,67 +413,77 @@ impl SyncContext {
         }
     }
 
-    /// Catch up the given conversations in order, each from its cursor in
-    /// `start_cursors` (missing = backfill floor). Stops early on shutdown.
-    /// When `track_progress` is set, backfill progress is recorded.
-    async fn catch_up(
+    /// Re-discover conversations and catch up, in order, every one not yet
+    /// caught up. Each starts from its stored cursor, else the backfill floor.
+    /// Stops early on shutdown.
+    ///
+    /// When `track_progress` is set, backfill progress is recorded over the
+    /// conversations pending at the start of this pass. Returns true if
+    /// discovery worked and every discovered conversation is now caught up.
+    async fn catch_up_pending(
         &self,
-        conversation_ids: &[String],
-        start_cursors: &HashMap<String, String>,
         track_progress: bool,
         shutdown: &watch::Receiver<bool>,
-    ) {
-        let total = conversation_ids.len() as u64;
+    ) -> bool {
+        let Some(ids) = self.discover().await else {
+            return false;
+        };
+        let pending: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !self.is_caught_up(id))
+            .collect();
+        if !pending.is_empty() {
+            info!(
+                count = pending.len(),
+                "Slack archive: catching up conversations"
+            );
+        }
+        let total = pending.len() as u64;
         if track_progress {
             self.archive.set_backfill(0, total);
         }
-        for (index, conversation_id) in conversation_ids.iter().enumerate() {
+        let mut all_caught_up = true;
+        for (index, conversation_id) in pending.iter().enumerate() {
             if *shutdown.borrow() {
-                return;
+                return false;
             }
-            let start_cursor = start_cursors.get(conversation_id).map(String::as_str);
-            if let Err(e) = self
-                .catch_up_conversation(conversation_id, start_cursor)
-                .await
-            {
-                self.report_error(format!(
-                    "Slack archive: catch-up of {conversation_id} failed: {e}"
-                ));
+            if !self.catch_up_one(conversation_id).await {
+                all_caught_up = false;
             }
             if track_progress {
                 self.archive.set_backfill(index as u64 + 1, total);
             }
         }
+        all_caught_up
     }
 
-    /// Re-discover conversations and catch up those without a cursor.
-    async fn catch_up_new_conversations(&self, shutdown: &watch::Receiver<bool>) {
-        let Some(ids) = self.discover().await else {
-            return;
-        };
-        let new_ids: Vec<String> = ids
-            .into_iter()
-            .filter(|id| self.has_no_cursor(id))
-            .collect();
-        if !new_ids.is_empty() {
-            info!(
-                count = new_ids.len(),
-                "Slack archive: catching up new conversations"
-            );
-            // These have no cursor, so they backfill from the floor.
-            self.catch_up(&new_ids, &HashMap::new(), false, shutdown)
-                .await;
-        }
-    }
-
-    /// True if the conversation has no cursor yet. A read error is logged and
-    /// counts as false, so the conversation is skipped rather than treated as new.
-    fn has_no_cursor(&self, conversation_id: &str) -> bool {
-        match self.store().cursor(conversation_id) {
-            Ok(cursor) => cursor.is_none(),
+    /// Catch up one conversation and mark it caught up on success. Failures
+    /// are logged and recorded, leaving it to be retried. Returns success.
+    ///
+    /// Live events do not move a conversation's cursor until it has been
+    /// caught up, so its stored cursor still marks what the archive had
+    /// before this run.
+    async fn catch_up_one(&self, conversation_id: &str) -> bool {
+        let start_cursor = match self.store().cursor(conversation_id) {
+            Ok(cursor) => cursor,
             Err(e) => {
                 self.report_error(format!(
                     "Slack archive: failed to read cursor of {conversation_id}, skipping it: {e}"
+                ));
+                return false;
+            }
+        };
+        match self
+            .catch_up_conversation(conversation_id, start_cursor.as_deref())
+            .await
+        {
+            Ok(()) => {
+                self.mark_caught_up(conversation_id);
+                true
+            }
+            Err(e) => {
+                self.report_error(format!(
+                    "Slack archive: catch-up of {conversation_id} failed: {e}"
                 ));
                 false
             }
@@ -495,15 +542,15 @@ async fn run_live_consumer(
     info!("Slack archive: live consumer stopped");
 }
 
-/// Initial catch-up, then periodic discovery and pruning until shutdown.
-async fn run_catch_up_loop(
-    ctx: Arc<SyncContext>,
-    startup_cursors: HashMap<String, String>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    if let Some(ids) = ctx.discover().await {
-        ctx.catch_up(&ids, &startup_cursors, true, &shutdown).await;
+/// Catch-up passes (at startup, then on every discovery tick) and periodic
+/// pruning until shutdown. Each pass catches up every discovered conversation
+/// not yet caught up; backfill progress is reported until a pass leaves none.
+async fn run_catch_up_loop(ctx: Arc<SyncContext>, mut shutdown: watch::Receiver<bool>) {
+    let mut backfilled = ctx.catch_up_pending(true, &shutdown).await;
+    if backfilled {
         info!("Slack archive: initial catch-up finished");
+    } else if !*shutdown.borrow() {
+        warn!("Slack archive: initial catch-up incomplete, retrying at the next discovery");
     }
     if !*shutdown.borrow() {
         ctx.prune();
@@ -521,7 +568,15 @@ async fn run_catch_up_loop(
                     break;
                 }
             }
-            _ = discovery.tick() => ctx.catch_up_new_conversations(&shutdown).await,
+            _ = discovery.tick() => {
+                let complete = ctx
+                    .catch_up_pending(!backfilled, &shutdown)
+                    .await;
+                if complete && !backfilled {
+                    info!("Slack archive: initial catch-up finished");
+                }
+                backfilled |= complete;
+            }
             _ = prune.tick() => ctx.prune(),
         }
     }
