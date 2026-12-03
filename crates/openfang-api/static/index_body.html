@@ -3287,6 +3287,11 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                         <template x-if="setting.setting_type === 'text'">
                           <input type="text" class="form-input" x-model="settingsValues[setting.key]" :placeholder="setting.label" style="width:100%">
                         </template>
+
+                        <!-- Textarea type -->
+                        <template x-if="setting.setting_type === 'textarea'">
+                          <textarea class="form-input" x-model="settingsValues[setting.key]" :placeholder="setting.label" rows="5" style="width:100%;resize:vertical;font-family:inherit"></textarea>
+                        </template>
                       </div>
                     </template>
                   </div>
