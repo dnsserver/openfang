@@ -14,6 +14,7 @@ pub mod knowledge;
 pub mod migration;
 pub mod semantic;
 pub mod session;
+pub mod slack_archive;
 pub mod structured;
 pub mod usage;
 

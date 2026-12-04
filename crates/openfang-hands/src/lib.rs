@@ -159,6 +159,8 @@ pub enum HandSettingType {
     Select,
     Text,
     Toggle,
+    /// Multi-line free text.
+    Textarea,
 }
 
 /// A single option within a Select-type setting.
@@ -186,7 +188,7 @@ pub struct HandSetting {
     pub default: String,
     #[serde(default)]
     pub options: Vec<HandSettingOption>,
-    /// Env var name to expose when a text-type setting has a value
+    /// Env var name to expose when a text- or textarea-type setting has a value
     /// (e.g. `ELEVENLABS_API_KEY` for an API key text field).
     #[serde(default)]
     pub env_var: Option<String>,
@@ -204,8 +206,9 @@ pub struct ResolvedSettings {
 ///
 /// For each setting, looks up the user's choice in `config` (falling back to
 /// `setting.default`). For Select-type settings, finds the matching option and
-/// collects its `provider_env` if present. Builds a prompt block summarising
-/// the user's configuration.
+/// collects its `provider_env` if present. Textarea values are rendered as the
+/// label followed by each line indented by two spaces. Builds a prompt block
+/// summarising the user's configuration.
 pub fn resolve_settings(
     settings: &[HandSetting],
     config: &HashMap<String, serde_json::Value>,
@@ -245,6 +248,19 @@ pub fn resolve_settings(
             HandSettingType::Text => {
                 if !chosen_value.is_empty() {
                     lines.push(format!("- {}: {}", setting.label, chosen_value));
+                    if let Some(ref env) = setting.env_var {
+                        env_vars.push(env.clone());
+                    }
+                }
+            }
+            HandSettingType::Textarea => {
+                if !chosen_value.is_empty() {
+                    let mut entry = format!("- {}:", setting.label);
+                    for line in chosen_value.lines() {
+                        entry.push_str("\n  ");
+                        entry.push_str(line);
+                    }
+                    lines.push(entry);
                     if let Some(ref env) = setting.env_var {
                         env_vars.push(env.clone());
                     }
@@ -789,6 +805,163 @@ metrics = []
         let resolved = resolve_settings(&settings, &config);
         assert!(resolved.prompt_block.contains("Enabled"));
         assert!(resolved.prompt_block.contains("large-v3"));
+    }
+
+    fn textarea_setting(key: &str, label: &str, default: &str, env: Option<&str>) -> HandSetting {
+        HandSetting {
+            key: key.to_string(),
+            label: label.to_string(),
+            description: String::new(),
+            setting_type: HandSettingType::Textarea,
+            default: default.to_string(),
+            options: vec![],
+            env_var: env.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resolve_settings_textarea_keeps_lines() {
+        let settings = vec![textarea_setting("team", "Team members", "", None)];
+        let mut config = HashMap::new();
+        config.insert(
+            "team".to_string(),
+            serde_json::json!("Ana | @ana | ana-gh\nBo | @bo | bo-gh"),
+        );
+        let resolved = resolve_settings(&settings, &config);
+        assert_eq!(
+            resolved.prompt_block,
+            "## User Configuration\n\n- Team members:\n  Ana | @ana | ana-gh\n  Bo | @bo | bo-gh"
+        );
+    }
+
+    #[test]
+    fn resolve_settings_textarea_mixed_with_other_settings() {
+        let settings = vec![
+            HandSetting {
+                key: "tts_enabled".to_string(),
+                label: "TTS".to_string(),
+                description: String::new(),
+                setting_type: HandSettingType::Toggle,
+                default: "false".to_string(),
+                options: vec![],
+                env_var: None,
+            },
+            textarea_setting("team", "Team members", "", Some("TEAM_ROSTER")),
+            HandSetting {
+                key: "custom_model".to_string(),
+                label: "Model".to_string(),
+                description: String::new(),
+                setting_type: HandSettingType::Text,
+                default: String::new(),
+                options: vec![],
+                env_var: None,
+            },
+        ];
+        let mut config = HashMap::new();
+        config.insert("tts_enabled".to_string(), serde_json::json!("true"));
+        config.insert(
+            "team".to_string(),
+            serde_json::json!("Ana | @ana | ana-gh\nBo | @bo | bo-gh"),
+        );
+        config.insert("custom_model".to_string(), serde_json::json!("large-v3"));
+        let resolved = resolve_settings(&settings, &config);
+        assert!(resolved
+            .prompt_block
+            .contains("- Team members:\n  Ana | @ana | ana-gh\n  Bo | @bo | bo-gh"));
+        assert_eq!(
+            resolved.prompt_block,
+            "## User Configuration\n\n- TTS: Enabled\n- Team members:\n  Ana | @ana | ana-gh\n  Bo | @bo | bo-gh\n- Model: large-v3"
+        );
+        assert_eq!(resolved.env_vars, vec!["TEAM_ROSTER"]);
+    }
+
+    #[test]
+    fn resolve_settings_textarea_crlf_and_trailing_newline() {
+        let settings = vec![textarea_setting("team", "Team members", "", None)];
+        let mut config = HashMap::new();
+        config.insert(
+            "team".to_string(),
+            serde_json::json!("Ana | @ana | ana-gh\r\nBo | @bo | bo-gh\r\n"),
+        );
+        let resolved = resolve_settings(&settings, &config);
+        assert_eq!(
+            resolved.prompt_block,
+            "## User Configuration\n\n- Team members:\n  Ana | @ana | ana-gh\n  Bo | @bo | bo-gh"
+        );
+    }
+
+    #[test]
+    fn resolve_settings_textarea_empty_produces_no_line() {
+        let settings = vec![textarea_setting(
+            "team",
+            "Team members",
+            "",
+            Some("TEAM_ROSTER"),
+        )];
+
+        // Explicit empty value
+        let mut config = HashMap::new();
+        config.insert("team".to_string(), serde_json::json!(""));
+        let resolved = resolve_settings(&settings, &config);
+        assert!(resolved.prompt_block.is_empty());
+        assert!(resolved.env_vars.is_empty());
+
+        // Absent config with empty default
+        let resolved = resolve_settings(&settings, &HashMap::new());
+        assert!(resolved.prompt_block.is_empty());
+        assert!(resolved.env_vars.is_empty());
+
+        // Mixed with another setting: no Team members line at all
+        let mut with_text = settings.clone();
+        with_text.push(HandSetting {
+            key: "custom_model".to_string(),
+            label: "Model".to_string(),
+            description: String::new(),
+            setting_type: HandSettingType::Text,
+            default: "large-v3".to_string(),
+            options: vec![],
+            env_var: None,
+        });
+        let resolved = resolve_settings(&with_text, &config);
+        assert_eq!(
+            resolved.prompt_block,
+            "## User Configuration\n\n- Model: large-v3"
+        );
+        assert!(resolved.env_vars.is_empty());
+    }
+
+    #[test]
+    fn hand_definition_with_textarea_setting() {
+        let toml_str = r#"
+id = "test"
+name = "Test Hand"
+description = "A test"
+category = "content"
+tools = []
+
+[[settings]]
+key = "team"
+label = "Team members"
+description = "One per line: name | slack | github"
+setting_type = "textarea"
+default = ""
+
+[agent]
+name = "test-hand"
+description = "Test"
+system_prompt = "Test."
+
+[dashboard]
+metrics = []
+"#;
+        let def: HandDefinition = toml::from_str(toml_str).unwrap();
+        assert_eq!(def.settings.len(), 1);
+        assert_eq!(def.settings[0].key, "team");
+        assert_eq!(def.settings[0].setting_type, HandSettingType::Textarea);
+        assert_eq!(
+            serde_json::to_value(&def.settings[0].setting_type).unwrap(),
+            serde_json::json!("textarea")
+        );
     }
 
     #[test]

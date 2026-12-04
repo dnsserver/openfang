@@ -181,6 +181,57 @@ pub trait KernelHandle: Send + Sync {
         Err("Hands system not available".to_string())
     }
 
+    /// Keyword search over the local Slack archive.
+    async fn slack_search(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _ = input;
+        Err("Slack archive is not enabled".to_string())
+    }
+
+    /// Read a whole Slack thread (parent and replies) from the archive.
+    async fn slack_thread(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _ = input;
+        Err("Slack archive is not enabled".to_string())
+    }
+
+    /// List archived Slack messages in a time range.
+    async fn slack_messages(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _ = input;
+        Err("Slack archive is not enabled".to_string())
+    }
+
+    /// Post a markdown message to the user's own Slack self-DM.
+    async fn slack_dm_self(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _ = input;
+        Err("Slack archive is not enabled".to_string())
+    }
+
+    /// Save a team summary for a date window to the archive and a markdown file.
+    async fn slack_summary_save(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _ = input;
+        Err("Slack archive is not enabled".to_string())
+    }
+
+    /// Get the most recent saved summary whose window ends before a date.
+    async fn slack_summary_previous(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _ = input;
+        Err("Slack archive is not enabled".to_string())
+    }
+
+    /// List saved Slack team summaries.
+    async fn slack_summary_list(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _ = input;
+        Err("Slack archive is not enabled".to_string())
+    }
+
     /// List discovered external A2A agents as (name, url) pairs.
     fn list_a2a_agents(&self) -> Vec<(String, String)> {
         vec![]

@@ -577,7 +577,7 @@ pub async fn get_agent_session(
                 }
                 let msg_idx = built_messages.len();
                 // Fix up the msg_idx for tool_use entries registered with sentinel
-                for (_, (mi, _)) in tool_use_index.iter_mut() {
+                for (mi, _) in tool_use_index.values_mut() {
                     if *mi == usize::MAX {
                         *mi = msg_idx;
                     }
@@ -5637,6 +5637,84 @@ pub async fn usage_daily(State(state): State<Arc<AppState>>) -> impl IntoRespons
 }
 
 // ---------------------------------------------------------------------------
+// Slack archive endpoints
+// ---------------------------------------------------------------------------
+
+/// GET /api/slack-archive/status — Slack archive status (always 200; disabled → enabled: false).
+pub async fn slack_archive_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let status = state.kernel.slack_archive_status();
+    Json(serde_json::to_value(&status).unwrap_or_default())
+}
+
+/// GET /api/slack-archive/summaries — List stored summaries (without Markdown bodies).
+pub async fn slack_archive_summaries(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let Some(archive) = state.kernel.slack_archive.get() else {
+        return (StatusCode::OK, Json(serde_json::json!({"summaries": []})));
+    };
+    match archive.summaries() {
+        Ok(summaries) => {
+            let list: Vec<serde_json::Value> = summaries
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "window_start": s.window_start,
+                        "window_end": s.window_end,
+                        "created_at": s.created_at,
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!({"summaries": list})))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        ),
+    }
+}
+
+/// GET /api/slack-archive/summaries/{id} — One stored summary, including its Markdown body.
+pub async fn slack_archive_summary(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let summary_id: i64 = match id.parse() {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invalid summary ID"})),
+            )
+        }
+    };
+    let Some(archive) = state.kernel.slack_archive.get() else {
+        let message = if state.kernel.slack_archive_status().enabled {
+            "Summary not found"
+        } else {
+            "Slack archive is not enabled"
+        };
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": message})),
+        );
+    };
+    match archive.summary(summary_id) {
+        Ok(Some(summary)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(&summary).unwrap_or_default()),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Summary not found"})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Budget endpoints
 // ---------------------------------------------------------------------------
 
@@ -9542,7 +9620,7 @@ pub async fn run_schedule(
             Json(serde_json::json!({
                 "status": "failed",
                 "schedule_id": id,
-                "error": format!("{e}"),
+                "error": e.to_string(),
             })),
         ),
     }

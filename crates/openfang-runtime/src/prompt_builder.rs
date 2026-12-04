@@ -531,6 +531,14 @@ pub fn tool_category(name: &str) -> &'static str {
             "Processes"
         }
 
+        "slack_search"
+        | "slack_thread"
+        | "slack_messages"
+        | "slack_dm_self"
+        | "slack_summary_save"
+        | "slack_summary_previous"
+        | "slack_summary_list" => "Slack archive",
+
         _ if name.starts_with("mcp_") => "MCP",
         _ if name.starts_with("skill_") => "Skills",
         _ => "Other",
@@ -605,6 +613,15 @@ pub fn tool_hint(name: &str) -> &'static str {
         "process_write" => "write to a process's stdin",
         "process_kill" => "terminate a running process",
         "process_list" => "list active processes",
+
+        // Slack archive
+        "slack_search" => "keyword search the local Slack archive",
+        "slack_thread" => "read a whole Slack thread",
+        "slack_messages" => "list archived Slack messages in a time range",
+        "slack_dm_self" => "post a message to your own Slack self-DM",
+        "slack_summary_save" => "save a team summary for a date window",
+        "slack_summary_previous" => "get the previous saved team summary",
+        "slack_summary_list" => "list saved team summaries",
 
         _ => "",
     }

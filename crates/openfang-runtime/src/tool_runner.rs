@@ -372,6 +372,15 @@ pub async fn execute_tool(
         "hand_status" => tool_hand_status(input, kernel).await,
         "hand_deactivate" => tool_hand_deactivate(input, kernel).await,
 
+        // Slack archive tools (delegated to kernel via KernelHandle trait)
+        "slack_search" => tool_slack_search(input, kernel).await,
+        "slack_thread" => tool_slack_thread(input, kernel).await,
+        "slack_messages" => tool_slack_messages(input, kernel).await,
+        "slack_dm_self" => tool_slack_dm_self(input, kernel).await,
+        "slack_summary_save" => tool_slack_summary_save(input, kernel).await,
+        "slack_summary_previous" => tool_slack_summary_previous(input, kernel).await,
+        "slack_summary_list" => tool_slack_summary_list(input, kernel).await,
+
         // A2A outbound tools (cross-instance agent communication)
         "a2a_discover" => tool_a2a_discover(input).await,
         "a2a_send" => tool_a2a_send(input, kernel).await,
@@ -1164,6 +1173,96 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                     "instance_id": { "type": "string", "description": "The UUID of the hand instance to deactivate" }
                 },
                 "required": ["instance_id"]
+            }),
+        },
+        // --- Slack archive tools ---
+        ToolDefinition {
+            name: "slack_search".to_string(),
+            description: "Keyword search (SQLite FTS) over the local Slack archive. Returns hits with permalink, author_name, conversation_name, ts, thread_ts, text, is_bot. Rephrase and retry if nothing is found.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords to search for; empty returns the newest messages first" },
+                    "since": { "type": "string", "description": "Start of the time range, inclusive: YYYY-MM-DD local date or unix seconds" },
+                    "until": { "type": "string", "description": "End of the time range, exclusive: YYYY-MM-DD local date or unix seconds" },
+                    "channels": { "type": "array", "items": { "type": "string" }, "description": "Conversation ids or names ('#' optional)" },
+                    "kinds": { "type": "array", "items": { "type": "string", "enum": ["channel", "private", "im", "mpim"] }, "description": "Conversation kinds to include" },
+                    "authors": { "type": "array", "items": { "type": "string" }, "description": "User ids, handles or display names ('@' optional)" },
+                    "thread_ts": { "type": "string", "description": "Restrict to messages in this thread" },
+                    "include_bots": { "type": "boolean", "description": "Include bot messages (default false)" },
+                    "limit": { "type": "integer", "description": "Maximum number of hits (default 50)" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "slack_thread".to_string(),
+            description: "Read a whole Slack thread (parent and replies) from the archive, oldest first.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "Conversation id or name" },
+                    "thread_ts": { "type": "string", "description": "Timestamp of the thread's parent message" }
+                },
+                "required": ["channel", "thread_ts"]
+            }),
+        },
+        ToolDefinition {
+            name: "slack_messages".to_string(),
+            description: "List archived Slack messages in a time range, oldest first, optionally by channels and authors.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "since": { "type": "string", "description": "Start of the time range, inclusive: YYYY-MM-DD local date or unix seconds" },
+                    "until": { "type": "string", "description": "End of the time range, exclusive: YYYY-MM-DD local date or unix seconds" },
+                    "channels": { "type": "array", "items": { "type": "string" }, "description": "Conversation ids or names ('#' optional)" },
+                    "authors": { "type": "array", "items": { "type": "string" }, "description": "User ids, handles or display names ('@' optional)" },
+                    "include_bots": { "type": "boolean", "description": "Include bot messages (default false)" },
+                    "limit": { "type": "integer", "description": "Maximum number of messages (default 50)" }
+                },
+                "required": ["since"]
+            }),
+        },
+        ToolDefinition {
+            name: "slack_dm_self".to_string(),
+            description: "Post a markdown message to your own Slack self-DM. Only use when the user explicitly asks.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Markdown message to post" }
+                },
+                "required": ["text"]
+            }),
+        },
+        ToolDefinition {
+            name: "slack_summary_save".to_string(),
+            description: "Save a team summary for a date window (replaces any saved summary for the same window) to the archive and to a markdown file. Returns id and file path.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "window_start": { "type": "string", "description": "First day of the window (YYYY-MM-DD)" },
+                    "window_end": { "type": "string", "description": "Last day of the window, inclusive (YYYY-MM-DD)" },
+                    "markdown": { "type": "string", "description": "The summary in markdown" }
+                },
+                "required": ["window_start", "window_end", "markdown"]
+            }),
+        },
+        ToolDefinition {
+            name: "slack_summary_previous".to_string(),
+            description: "Get the most recent saved summary whose window ends before a date (default: today, local).".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "before": { "type": "string", "description": "Date (YYYY-MM-DD); defaults to today, local" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "slack_summary_list".to_string(),
+            description: "List saved summaries (id, window_start, window_end, created_at).".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {}
             }),
         },
         // --- A2A outbound tools ---
@@ -2705,6 +2804,70 @@ async fn tool_hand_deactivate(
         .ok_or("Missing 'instance_id' parameter")?;
     kh.hand_deactivate(instance_id).await?;
     Ok(format!("Hand instance '{}' deactivated.", instance_id))
+}
+
+// ---------------------------------------------------------------------------
+// Slack archive tools (delegated to kernel via KernelHandle trait)
+// ---------------------------------------------------------------------------
+
+fn slack_result_json(result: serde_json::Value) -> Result<String, String> {
+    serde_json::to_string_pretty(&result).map_err(|e| format!("Serialize error: {e}"))
+}
+
+async fn tool_slack_search(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    slack_result_json(kh.slack_search(input).await?)
+}
+
+async fn tool_slack_thread(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    slack_result_json(kh.slack_thread(input).await?)
+}
+
+async fn tool_slack_messages(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    slack_result_json(kh.slack_messages(input).await?)
+}
+
+async fn tool_slack_dm_self(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    slack_result_json(kh.slack_dm_self(input).await?)
+}
+
+async fn tool_slack_summary_save(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    slack_result_json(kh.slack_summary_save(input).await?)
+}
+
+async fn tool_slack_summary_previous(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    slack_result_json(kh.slack_summary_previous(input).await?)
+}
+
+async fn tool_slack_summary_list(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    slack_result_json(kh.slack_summary_list(input).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -4996,5 +5159,215 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_lowercase().contains("kernel"));
+    }
+
+    // --- Slack archive tool wiring (verifier tests) ---
+
+    const SLACK_TOOLS: [&str; 7] = [
+        "slack_search",
+        "slack_thread",
+        "slack_messages",
+        "slack_dm_self",
+        "slack_summary_save",
+        "slack_summary_previous",
+        "slack_summary_list",
+    ];
+
+    fn slack_tool_def(name: &str) -> ToolDefinition {
+        builtin_tool_definitions()
+            .into_iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} missing from builtin_tool_definitions"))
+    }
+
+    fn sorted_keys(v: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = v
+            .as_object()
+            .expect("properties must be an object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn sorted_required(schema: &serde_json::Value) -> Vec<String> {
+        let mut req: Vec<String> = schema
+            .get("required")
+            .and_then(|r| r.as_array())
+            .map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default();
+        req.sort();
+        req
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn test_slack_tools_in_builtin_definitions_with_schemas() {
+        let cases: [(&str, &[&str], &[&str]); 7] = [
+            (
+                "slack_search",
+                &[
+                    "query",
+                    "since",
+                    "until",
+                    "channels",
+                    "kinds",
+                    "authors",
+                    "thread_ts",
+                    "include_bots",
+                    "limit",
+                ],
+                &[],
+            ),
+            (
+                "slack_thread",
+                &["channel", "thread_ts"],
+                &["channel", "thread_ts"],
+            ),
+            (
+                "slack_messages",
+                &[
+                    "since",
+                    "until",
+                    "channels",
+                    "authors",
+                    "include_bots",
+                    "limit",
+                ],
+                &["since"],
+            ),
+            ("slack_dm_self", &["text"], &["text"]),
+            (
+                "slack_summary_save",
+                &["window_start", "window_end", "markdown"],
+                &["window_start", "window_end", "markdown"],
+            ),
+            ("slack_summary_previous", &["before"], &[]),
+            ("slack_summary_list", &[], &[]),
+        ];
+        for (name, props, required) in cases {
+            let def = slack_tool_def(name);
+            assert!(!def.description.is_empty(), "{name} needs a description");
+            let schema = &def.input_schema;
+            assert_eq!(schema["type"], "object", "{name} schema type");
+            assert_eq!(
+                sorted_keys(&schema["properties"]),
+                strs(props),
+                "{name} properties"
+            );
+            assert_eq!(sorted_required(schema), strs(required), "{name} required");
+        }
+
+        let search = slack_tool_def("slack_search").input_schema;
+        let kinds = &search["properties"]["kinds"];
+        assert_eq!(kinds["type"], "array");
+        let mut enum_vals: Vec<String> = kinds["items"]["enum"]
+            .as_array()
+            .expect("kinds items must have an enum")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        enum_vals.sort();
+        assert_eq!(enum_vals, strs(&["channel", "private", "im", "mpim"]));
+        for arr in ["channels", "kinds", "authors"] {
+            assert_eq!(
+                search["properties"][arr]["type"], "array",
+                "slack_search.{arr}"
+            );
+        }
+        assert_eq!(search["properties"]["include_bots"]["type"], "boolean");
+        assert_eq!(search["properties"]["limit"]["type"], "integer");
+
+        // Each name appears exactly once.
+        let defs = builtin_tool_definitions();
+        for name in SLACK_TOOLS {
+            assert_eq!(
+                defs.iter().filter(|d| d.name == name).count(),
+                1,
+                "{name} duplicated"
+            );
+        }
+    }
+
+    #[test]
+    fn test_slack_tools_prompt_category_and_hint() {
+        for name in SLACK_TOOLS {
+            assert_eq!(
+                crate::prompt_builder::tool_category(name),
+                "Slack archive",
+                "{name}"
+            );
+            assert!(
+                !crate::prompt_builder::tool_hint(name).is_empty(),
+                "{name} hint"
+            );
+        }
+    }
+
+    async fn run_slack_tool(
+        name: &str,
+        kernel: Option<&Arc<dyn crate::kernel_handle::KernelHandle>>,
+    ) -> ToolResult {
+        execute_tool(
+            "test-id",
+            name,
+            &serde_json::json!({}),
+            kernel,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None, // media_engine
+            None, // exec_policy
+            None, // tts_engine
+            None, // docker_config
+            None, // process_manager
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_slack_tools_default_kernel_impl_reports_not_enabled() {
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = Arc::new(FakeKernelHandle::new());
+        for name in SLACK_TOOLS {
+            let result = run_slack_tool(name, Some(&handle)).await;
+            assert!(
+                result.is_error,
+                "{name}: expected error, got {}",
+                result.content
+            );
+            assert!(
+                result.content.contains("Slack archive is not enabled"),
+                "{name}: unexpected content {}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_slack_tools_without_kernel_report_kernel_unavailable() {
+        for name in SLACK_TOOLS {
+            let result = run_slack_tool(name, None).await;
+            assert!(
+                result.is_error,
+                "{name}: expected error, got {}",
+                result.content
+            );
+            assert!(
+                result.content.contains("Kernel handle not available"),
+                "{name}: unexpected content {}",
+                result.content
+            );
+        }
     }
 }

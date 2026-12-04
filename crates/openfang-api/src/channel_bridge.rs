@@ -516,7 +516,7 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
                 let job = openfang_types::scheduler::CronJob {
                     id: openfang_types::scheduler::CronJobId::new(),
                     agent_id: agent.id,
-                    name: format!("chat-{}", &agent.name),
+                    name: format!("chat-{}", agent.name),
                     enabled: true,
                     schedule: openfang_types::scheduler::CronSchedule::Cron {
                         expr: cron_expr.clone(),
@@ -1036,7 +1036,7 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
             // openfang knows how to talk to, most of which aren't set up.
             catalog
                 .list_providers()
-                .into_iter()
+                .iter()
                 .filter(|p| {
                     matches!(
                         p.auth_status,

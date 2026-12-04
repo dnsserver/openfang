@@ -1162,6 +1162,9 @@ pub struct KernelConfig {
     pub network: NetworkConfig,
     /// Channel bridge configuration (Telegram, etc.).
     pub channels: ChannelsConfig,
+    /// Slack workspace archive (user-token mirror of conversations) configuration.
+    #[serde(default)]
+    pub slack_archive: SlackArchiveConfig,
     /// API authentication key. When set, all API endpoints (except /api/health)
     /// require a `Authorization: Bearer <key>` header.
     /// If empty, the API is unauthenticated (local development only).
@@ -1502,6 +1505,7 @@ impl Default for KernelConfig {
             memory: MemoryConfig::default(),
             network: NetworkConfig::default(),
             channels: ChannelsConfig::default(),
+            slack_archive: SlackArchiveConfig::default(),
             api_key: String::new(),
             mode: KernelMode::default(),
             language: "en".to_string(),
@@ -1587,6 +1591,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("memory", &self.memory)
             .field("network", &self.network)
             .field("channels", &self.channels)
+            .field("slack_archive", &self.slack_archive)
             .field(
                 "api_key",
                 &if self.api_key.is_empty() {
@@ -2069,6 +2074,45 @@ impl Default for SlackConfig {
             auto_thread_reply: true,
             thread_ttl_hours: 24,
             unfurl_links: true,
+        }
+    }
+}
+
+/// Slack workspace archive configuration.
+///
+/// Mirrors the user's Slack conversations into a local store using a user
+/// token (xoxp-) for history/backfill and an app-level token (xapp-) for
+/// Socket Mode live events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlackArchiveConfig {
+    /// Whether the archive is enabled (default: false).
+    pub enabled: bool,
+    /// Name of the credential holding the user token (xoxp-).
+    pub user_token_env: String,
+    /// Name of the credential holding the app-level token (xapp-).
+    pub app_token_env: String,
+    /// Archive database path (None = `<home_dir>/slack/messages.db`).
+    pub db_path: Option<PathBuf>,
+    /// Conversation IDs to exclude from archiving.
+    #[serde(default, deserialize_with = "deserialize_string_or_int_vec")]
+    pub exclude_channels: Vec<String>,
+    /// Days of history to backfill on first sync (default: 30).
+    pub backfill_days: u32,
+    /// Days to retain archived messages (default: 365).
+    pub retention_days: u32,
+}
+
+impl Default for SlackArchiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            user_token_env: "SLACK_USER_TOKEN".to_string(),
+            app_token_env: "SLACK_ARCHIVE_APP_TOKEN".to_string(),
+            db_path: None,
+            exclude_channels: vec![],
+            backfill_days: 30,
+            retention_days: 365,
         }
     }
 }
@@ -3441,6 +3485,19 @@ impl KernelConfig {
                 ));
             }
         }
+        if self.slack_archive.enabled {
+            let archive = &self.slack_archive;
+            for (field, name) in [
+                ("user_token_env", &archive.user_token_env),
+                ("app_token_env", &archive.app_token_env),
+            ] {
+                if name.trim().is_empty() {
+                    warnings.push(format!("Slack archive enabled but {field} is empty"));
+                } else if std::env::var(name).unwrap_or_default().is_empty() {
+                    warnings.push(format!("Slack archive enabled but {name} is not set"));
+                }
+            }
+        }
         if let Some(ref wa) = self.channels.whatsapp {
             if std::env::var(&wa.access_token_env)
                 .unwrap_or_default()
@@ -4714,5 +4771,82 @@ shell_env_passthrough = ["*"]
 "#;
         let policy: ExecPolicy = toml::from_str(toml_str).unwrap();
         assert_eq!(policy.shell_env_passthrough, vec!["*"]);
+    }
+
+    fn slack_archive_warnings(config: &KernelConfig) -> Vec<String> {
+        config
+            .validate()
+            .into_iter()
+            .filter(|w| w.starts_with("Slack archive"))
+            .collect()
+    }
+
+    #[test]
+    fn test_validate_slack_archive_disabled_no_warnings() {
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = false;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_DISABLED_USER".into();
+        config.slack_archive.app_token_env = String::new();
+        assert!(slack_archive_warnings(&config).is_empty());
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_unset_env() {
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_UNSET_USER".into();
+        config.slack_archive.app_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_UNSET_APP".into();
+        assert_eq!(
+            slack_archive_warnings(&config),
+            vec![
+                "Slack archive enabled but OPENFANG_TEST_SLACK_ARCHIVE_UNSET_USER is not set"
+                    .to_string(),
+                "Slack archive enabled but OPENFANG_TEST_SLACK_ARCHIVE_UNSET_APP is not set"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_empty_names() {
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = String::new();
+        config.slack_archive.app_token_env = "   ".into();
+        assert_eq!(
+            slack_archive_warnings(&config),
+            vec![
+                "Slack archive enabled but user_token_env is empty".to_string(),
+                "Slack archive enabled but app_token_env is empty".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_empty_env_value() {
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_USER", "");
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_USER".into();
+        config.slack_archive.app_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_APP".into();
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_APP", "xapp-test");
+        assert_eq!(
+            slack_archive_warnings(&config),
+            vec![
+                "Slack archive enabled but OPENFANG_TEST_SLACK_ARCHIVE_EMPTY_VALUE_USER is not set"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_slack_archive_enabled_env_set_no_warnings() {
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_SET_USER", "xoxp-test");
+        std::env::set_var("OPENFANG_TEST_SLACK_ARCHIVE_SET_APP", "xapp-test");
+        let mut config = KernelConfig::default();
+        config.slack_archive.enabled = true;
+        config.slack_archive.user_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_SET_USER".into();
+        config.slack_archive.app_token_env = "OPENFANG_TEST_SLACK_ARCHIVE_SET_APP".into();
+        assert!(slack_archive_warnings(&config).is_empty());
     }
 }

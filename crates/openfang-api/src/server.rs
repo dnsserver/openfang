@@ -175,6 +175,18 @@ pub async fn build_router(
             axum::routing::get(routes::health_detail),
         )
         .route("/api/status", axum::routing::get(routes::status))
+        .route(
+            "/api/slack-archive/status",
+            axum::routing::get(routes::slack_archive_status),
+        )
+        .route(
+            "/api/slack-archive/summaries",
+            axum::routing::get(routes::slack_archive_summaries),
+        )
+        .route(
+            "/api/slack-archive/summaries/{id}",
+            axum::routing::get(routes::slack_archive_summary),
+        )
         .route("/api/version", axum::routing::get(routes::version))
         .route(
             "/api/agents",

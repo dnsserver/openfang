@@ -352,6 +352,23 @@
             </div>
           </div>
 
+          <!-- Slack archive status (hidden when disabled or unavailable) -->
+          <template x-if="slackArchive">
+            <div class="card mb-4">
+              <div class="flex justify-between items-center mb-2">
+                <div class="card-header" style="margin:0">Slack archive</div>
+                <span class="badge" :class="slackArchiveState.cls" x-text="slackArchiveState.label"></span>
+              </div>
+              <div class="detail-grid" style="margin-top:8px">
+                <div class="detail-row"><span class="detail-label">Messages</span><span class="detail-value" x-text="formatNumber(slackArchive.messages)"></span></div>
+                <div class="detail-row"><span class="detail-label">Conversations</span><span class="detail-value" x-text="formatNumber(slackArchive.conversations)"></span></div>
+                <div class="detail-row" x-show="slackArchiveBackfill"><span class="detail-label">Backfill</span><span class="detail-value" x-text="slackArchiveBackfill"></span></div>
+                <div class="detail-row"><span class="detail-label">Last event</span><span class="detail-value" :title="slackArchive.last_event_at ? new Date(slackArchive.last_event_at).toLocaleString() : ''" x-text="slackArchive.last_event_at ? timeAgo(slackArchive.last_event_at) : 'none'"></span></div>
+              </div>
+              <div class="text-xs" style="color:var(--error);margin-top:8px" x-show="slackArchive.last_error" x-text="slackArchive.last_error"></div>
+            </div>
+          </template>
+
           <div class="overview-grid">
             <!-- System Health -->
             <div class="card">
@@ -3287,6 +3304,11 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                         <template x-if="setting.setting_type === 'text'">
                           <input type="text" class="form-input" x-model="settingsValues[setting.key]" :placeholder="setting.label" style="width:100%">
                         </template>
+
+                        <!-- Textarea type -->
+                        <template x-if="setting.setting_type === 'textarea'">
+                          <textarea class="form-input" x-model="settingsValues[setting.key]" :placeholder="setting.label" rows="5" style="width:100%;resize:vertical;font-family:inherit"></textarea>
+                        </template>
                       </div>
                     </template>
                   </div>
@@ -3310,7 +3332,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path"]</pre>
                         <template x-for="setting in (setupWizard.settings || [])" :key="setting.key">
                           <div class="launch-summary-row">
                             <span class="row-label" x-text="setting.label"></span>
-                            <span class="row-value" x-text="getSettingDisplayValue(setting)"></span>
+                            <span class="row-value" style="white-space:pre-wrap" x-text="getSettingDisplayValue(setting)"></span>
                           </div>
                         </template>
 
