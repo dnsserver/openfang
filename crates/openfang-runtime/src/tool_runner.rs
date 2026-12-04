@@ -354,6 +354,10 @@ pub async fn execute_tool(
         "cron_list" => tool_cron_list(kernel, caller_agent_id).await,
         "cron_cancel" => tool_cron_cancel(input, kernel).await,
 
+        // Agent records (append-only event log, keyed to the caller)
+        "record_append" => tool_record_append(input, kernel, caller_agent_id),
+        "record_query" => tool_record_query(input, kernel, caller_agent_id),
+
         // Channel send tool (proactive outbound messaging)
         "channel_send" => tool_channel_send(input, kernel, workspace_root).await,
 
@@ -1263,6 +1267,37 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {}
+            }),
+        },
+        // --- Agent records tools ---
+        ToolDefinition {
+            name: "record_append".to_string(),
+            description: "Append an event to your own append-only record log. Rows are never edited or deleted by agents; they expire after 30 days. Returns {\"id\": N}; ids increase in event order.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "stream": { "type": "string", "description": "Stream name, e.g. 'pr-reviewer' (lowercase letters, digits, '_', '.', '-'; must start with a letter or digit; max 64 chars)" },
+                    "subject": { "type": "string", "description": "What the event is about, e.g. 'owner/repo#123' (1-256 chars, no control characters)" },
+                    "kind": { "type": "string", "description": "Event kind, e.g. 'review_posted' (same character rules as stream)" },
+                    "data": { "type": "object", "description": "Event payload as a JSON object (max 16 KB serialized)" }
+                },
+                "required": ["stream", "subject", "kind", "data"]
+            }),
+        },
+        ToolDefinition {
+            name: "record_query".to_string(),
+            description: "Read your own records from a stream. Returns a JSON array of {id, subject, kind, data, created_at}. Results are ALWAYS in chronological order (oldest first), even with order=\"desc\": \"desc\" only selects the newest `limit` rows instead of the oldest.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "stream": { "type": "string", "description": "Stream name to read" },
+                    "subject": { "type": "string", "description": "Only rows with this subject" },
+                    "kind": { "type": "string", "description": "Only rows of this kind" },
+                    "since": { "type": "string", "description": "Only rows created at or after this RFC3339 time, e.g. '2026-01-01T00:00:00Z'" },
+                    "limit": { "type": "integer", "description": "Maximum rows to return (default 50, max 200)" },
+                    "order": { "type": "string", "enum": ["asc", "desc"], "description": "'asc' (default) selects the oldest rows, 'desc' the newest; output is oldest-first either way" }
+                },
+                "required": ["stream"]
             }),
         },
         // --- A2A outbound tools ---
@@ -2552,6 +2587,155 @@ async fn tool_cron_cancel(
         .ok_or("Missing 'job_id' parameter")?;
     kh.cron_cancel(job_id).await?;
     Ok(format!("Cron job '{job_id}' cancelled."))
+}
+
+// ---------------------------------------------------------------------------
+// Agent records tools (append-only event log, always keyed to the caller)
+// ---------------------------------------------------------------------------
+
+/// Maximum serialized size of a record's `data` object.
+const RECORD_MAX_DATA_BYTES: usize = 16 * 1024;
+/// Maximum length of a record subject, in characters.
+const RECORD_MAX_SUBJECT_CHARS: usize = 256;
+/// Default and maximum number of rows returned by `record_query`.
+const RECORD_DEFAULT_LIMIT: u64 = 50;
+const RECORD_MAX_LIMIT: u64 = 200;
+
+/// Validate a stream or kind name: `^[a-z0-9][a-z0-9_.-]{0,63}$`.
+fn validate_record_name<'a>(field: &str, value: Option<&'a str>) -> Result<&'a str, String> {
+    let value = value.ok_or_else(|| format!("Missing '{field}' parameter"))?;
+    let mut chars = value.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
+    if first_ok && rest_ok && value.len() <= 64 {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Invalid '{field}': must match ^[a-z0-9][a-z0-9_.-]{{0,63}}$"
+        ))
+    }
+}
+
+/// Validate a record subject: 1..=256 characters, no control characters.
+fn validate_record_subject(value: Option<&str>) -> Result<&str, String> {
+    let value = value.ok_or("Missing 'subject' parameter")?;
+    let len = value.chars().count();
+    if len == 0 || len > RECORD_MAX_SUBJECT_CHARS {
+        return Err(format!(
+            "Invalid 'subject': must be 1-{RECORD_MAX_SUBJECT_CHARS} characters"
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err("Invalid 'subject': control characters are not allowed".to_string());
+    }
+    Ok(value)
+}
+
+/// Validate a record's data: a JSON object of at most 16 KB serialized.
+fn validate_record_data(value: Option<&serde_json::Value>) -> Result<&serde_json::Value, String> {
+    let value = value.ok_or("Missing 'data' parameter")?;
+    if !value.is_object() {
+        return Err("Invalid 'data': must be a JSON object".to_string());
+    }
+    let size = value.to_string().len();
+    if size > RECORD_MAX_DATA_BYTES {
+        return Err(format!(
+            "Invalid 'data': {size} bytes serialized, max {RECORD_MAX_DATA_BYTES}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parse and validate `record_query` input (everything except the caller id).
+fn parse_record_query(
+    input: &serde_json::Value,
+) -> Result<openfang_memory::records::RecordQuery, String> {
+    use openfang_memory::records::{RecordOrder, RecordQuery};
+
+    let stream = validate_record_name("stream", input["stream"].as_str())?;
+    let subject = match input.get("subject").filter(|v| !v.is_null()) {
+        Some(v) => Some(validate_record_subject(v.as_str())?.to_string()),
+        None => None,
+    };
+    let kind = match input.get("kind").filter(|v| !v.is_null()) {
+        Some(v) => Some(validate_record_name("kind", v.as_str())?.to_string()),
+        None => None,
+    };
+    let since = match input.get("since").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or("Invalid 'since': must be an RFC3339 string")?;
+            let ts = chrono::DateTime::parse_from_rfc3339(s)
+                .map_err(|e| format!("Invalid 'since' (expected RFC3339): {e}"))?;
+            Some(ts.with_timezone(&chrono::Utc))
+        }
+        None => None,
+    };
+    let limit = match input.get("limit").filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_u64()
+            .ok_or("Invalid 'limit': must be a non-negative integer")?,
+        None => RECORD_DEFAULT_LIMIT,
+    };
+    let order = match input.get("order").filter(|v| !v.is_null()) {
+        None => RecordOrder::Asc,
+        Some(v) => match v.as_str() {
+            Some("asc") => RecordOrder::Asc,
+            Some("desc") => RecordOrder::Desc,
+            _ => return Err(format!("Invalid 'order': {v} (expected 'asc' or 'desc')")),
+        },
+    };
+    Ok(RecordQuery {
+        stream: stream.to_string(),
+        subject,
+        kind,
+        since,
+        limit: limit.clamp(1, RECORD_MAX_LIMIT) as usize,
+        order,
+    })
+}
+
+fn tool_record_append(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+    caller_agent_id: Option<&str>,
+) -> Result<String, String> {
+    let stream = validate_record_name("stream", input["stream"].as_str())?;
+    let subject = validate_record_subject(input["subject"].as_str())?;
+    let kind = validate_record_name("kind", input["kind"].as_str())?;
+    let data = validate_record_data(input.get("data"))?;
+    let kh = require_kernel(kernel)?;
+    let agent_id = caller_agent_id.ok_or("Agent ID required for record_append")?;
+    let id = kh.record_append(agent_id, stream, subject, kind, data)?;
+    Ok(serde_json::json!({ "id": id }).to_string())
+}
+
+fn tool_record_query(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+    caller_agent_id: Option<&str>,
+) -> Result<String, String> {
+    let query = parse_record_query(input)?;
+    let kh = require_kernel(kernel)?;
+    let agent_id = caller_agent_id.ok_or("Agent ID required for record_query")?;
+    let rows: Vec<serde_json::Value> = kh
+        .record_query(agent_id, &query)?
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "subject": r.subject,
+                "kind": r.kind,
+                "data": r.data,
+                "created_at": r.created_at,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&rows).map_err(|e| format!("Serialize error: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -5369,5 +5553,146 @@ mod tests {
                 result.content
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod record_tool_tests {
+    use super::*;
+    use openfang_memory::records::RecordOrder;
+    use serde_json::json;
+
+    fn append_input(stream: &str, data: serde_json::Value) -> serde_json::Value {
+        json!({ "stream": stream, "subject": "owner/repo#1", "kind": "review_posted", "data": data })
+    }
+
+    /// Validation runs before the kernel is consulted, so `None` kernel
+    /// reaching the kernel check means the input was accepted.
+    fn append_err(input: &serde_json::Value) -> String {
+        tool_record_append(input, None, Some("agent")).unwrap_err()
+    }
+
+    #[test]
+    fn record_append_rejects_bad_stream_names() {
+        for bad in [
+            "",
+            "Upper",
+            "-lead",
+            "_lead",
+            "has space",
+            "a/b",
+            &"a".repeat(65),
+        ] {
+            let err = append_err(&append_input(bad, json!({})));
+            assert!(err.contains("Invalid 'stream'"), "{bad:?}: {err}");
+        }
+        let err = append_err(&json!({ "subject": "s", "kind": "k", "data": {} }));
+        assert!(err.contains("Missing 'stream'"), "{err}");
+    }
+
+    #[test]
+    fn record_append_accepts_valid_names() {
+        for ok in ["pr-reviewer", "a", "0.v1_x-y", &"a".repeat(64)] {
+            let err = append_err(&append_input(ok, json!({})));
+            assert!(err.to_lowercase().contains("kernel"), "{ok:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn record_append_rejects_bad_kind_and_subject() {
+        let mut input = append_input("pr", json!({}));
+        input["kind"] = json!("Bad Kind");
+        assert!(append_err(&input).contains("Invalid 'kind'"));
+
+        for bad in [String::new(), "a\nb".to_string(), "x".repeat(257)] {
+            let mut input = append_input("pr", json!({}));
+            input["subject"] = json!(bad);
+            assert!(append_err(&input).contains("Invalid 'subject'"), "{bad:?}");
+        }
+        let mut input = append_input("pr", json!({}));
+        input["subject"] = json!("é".repeat(256));
+        assert!(append_err(&input).to_lowercase().contains("kernel"));
+    }
+
+    #[test]
+    fn record_append_rejects_non_object_data() {
+        for bad in [json!([1, 2]), json!("text"), json!(3), json!(null)] {
+            let err = append_err(&append_input("pr", bad.clone()));
+            assert!(err.contains("must be a JSON object"), "{bad}: {err}");
+        }
+        let mut input = append_input("pr", json!({}));
+        input.as_object_mut().unwrap().remove("data");
+        assert!(append_err(&input).contains("Missing 'data'"));
+    }
+
+    #[test]
+    fn record_append_rejects_oversized_data() {
+        // {"k":"<s>"} serializes to s.len() + 8 bytes.
+        let at_limit = json!({ "k": "x".repeat(RECORD_MAX_DATA_BYTES - 8) });
+        assert_eq!(at_limit.to_string().len(), RECORD_MAX_DATA_BYTES);
+        assert!(append_err(&append_input("pr", at_limit))
+            .to_lowercase()
+            .contains("kernel"));
+
+        let over = json!({ "k": "x".repeat(RECORD_MAX_DATA_BYTES - 7) });
+        let err = append_err(&append_input("pr", over));
+        assert!(err.contains("max 16384"), "{err}");
+    }
+
+    #[test]
+    fn record_query_parses_defaults_and_options() {
+        let q = parse_record_query(&json!({ "stream": "pr" })).unwrap();
+        assert_eq!(q.stream, "pr");
+        assert_eq!((q.subject, q.kind, q.since), (None, None, None));
+        assert_eq!(q.limit, 50);
+        assert_eq!(q.order, RecordOrder::Asc);
+
+        let q = parse_record_query(&json!({
+            "stream": "pr", "subject": "o/r#2", "kind": "trigger_seen",
+            "since": "2026-01-01T01:00:00+01:00", "limit": 1000, "order": "desc"
+        }))
+        .unwrap();
+        assert_eq!(q.subject.as_deref(), Some("o/r#2"));
+        assert_eq!(q.kind.as_deref(), Some("trigger_seen"));
+        assert_eq!(q.since.unwrap().to_rfc3339(), "2026-01-01T00:00:00+00:00");
+        assert_eq!(q.limit, 200);
+        assert_eq!(q.order, RecordOrder::Desc);
+    }
+
+    #[test]
+    fn record_query_rejects_bad_input() {
+        let cases = [
+            (json!({}), "Missing 'stream'"),
+            (json!({ "stream": "Bad" }), "Invalid 'stream'"),
+            (json!({ "stream": "pr", "kind": "a b" }), "Invalid 'kind'"),
+            (
+                json!({ "stream": "pr", "subject": "" }),
+                "Invalid 'subject'",
+            ),
+            (
+                json!({ "stream": "pr", "since": "yesterday" }),
+                "Invalid 'since'",
+            ),
+            (json!({ "stream": "pr", "limit": -1 }), "Invalid 'limit'"),
+            (
+                json!({ "stream": "pr", "order": "newest" }),
+                "Invalid 'order'",
+            ),
+        ];
+        for (input, expected) in cases {
+            let err = parse_record_query(&input).unwrap_err();
+            assert!(err.contains(expected), "{input}: {err}");
+        }
+    }
+
+    #[test]
+    fn record_tools_defined_and_query_says_chronological() {
+        let defs = builtin_tool_definitions();
+        assert!(defs.iter().any(|d| d.name == "record_append"));
+        let query = defs.iter().find(|d| d.name == "record_query").unwrap();
+        assert!(query
+            .description
+            .contains("chronological order (oldest first)"));
+        assert!(query.description.contains("order=\"desc\""));
     }
 }

@@ -12,6 +12,7 @@ pub mod consolidation;
 pub mod http_client;
 pub mod knowledge;
 pub mod migration;
+pub mod records;
 pub mod semantic;
 pub mod session;
 pub mod slack_archive;

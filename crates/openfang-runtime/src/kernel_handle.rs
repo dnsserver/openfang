@@ -126,6 +126,30 @@ pub trait KernelHandle: Send + Sync {
         Err("Cron scheduler not available".to_string())
     }
 
+    /// Append a record to the calling agent's event log. Returns the row id.
+    /// `agent_id` must be the caller's own id, never taken from tool input.
+    fn record_append(
+        &self,
+        agent_id: &str,
+        stream: &str,
+        subject: &str,
+        kind: &str,
+        data: &serde_json::Value,
+    ) -> Result<i64, String> {
+        let _ = (agent_id, stream, subject, kind, data);
+        Err("Agent records not available".to_string())
+    }
+
+    /// Query the calling agent's records (always returned in chronological order).
+    fn record_query(
+        &self,
+        agent_id: &str,
+        query: &openfang_memory::records::RecordQuery,
+    ) -> Result<Vec<openfang_memory::records::Record>, String> {
+        let _ = (agent_id, query);
+        Err("Agent records not available".to_string())
+    }
+
     /// Check if a tool requires approval based on current policy.
     fn requires_approval(&self, tool_name: &str) -> bool {
         let _ = tool_name;
