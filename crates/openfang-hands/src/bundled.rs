@@ -535,10 +535,11 @@ mod tests {
             "shell_exec",
             "file_read",
             "file_write",
-            "cron_create",
             "cron_list",
             "cron_cancel",
             "memory_store",
+            "record_append",
+            "record_query",
         ] {
             assert!(def.tools.iter().any(|t| t == tool), "must have tool {tool}");
         }

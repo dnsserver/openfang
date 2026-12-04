@@ -539,6 +539,8 @@ pub fn tool_category(name: &str) -> &'static str {
         | "slack_summary_previous"
         | "slack_summary_list" => "Slack archive",
 
+        "record_append" | "record_query" => "Records",
+
         _ if name.starts_with("mcp_") => "MCP",
         _ if name.starts_with("skill_") => "Skills",
         _ => "Other",
@@ -622,6 +624,10 @@ pub fn tool_hint(name: &str) -> &'static str {
         "slack_summary_save" => "save a team summary for a date window",
         "slack_summary_previous" => "get the previous saved team summary",
         "slack_summary_list" => "list saved team summaries",
+
+        // Records
+        "record_append" => "append an event to your own record log",
+        "record_query" => "read your own record log (oldest first)",
 
         _ => "",
     }

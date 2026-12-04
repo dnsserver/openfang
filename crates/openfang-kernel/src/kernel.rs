@@ -41,6 +41,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use tracing::{debug, info, warn};
 
+/// Agent records older than this many days are deleted by the daily retention task.
+const AGENT_RECORDS_RETENTION_DAYS: i64 = 30;
+
 /// The main OpenFang kernel — coordinates all subsystems.
 /// Stub LLM driver used when no providers are configured.
 /// Returns a helpful error so the dashboard still boots and users can configure providers.
@@ -3958,10 +3961,14 @@ impl OpenFangKernel {
                 heartbeat_interval_secs: def.agent.heartbeat_interval_secs.unwrap_or(30),
                 ..Default::default()
             }),
-            // Autonomous hands must run in Continuous mode so the background loop picks them up.
-            // Reactive (default) only fires on incoming messages, so autonomous hands would be inert.
+            // Hands that declare [[watches]] are event-driven: they stay Reactive and only run
+            // when a watch wakes them or someone messages them, never on a timer.
+            // Other autonomous hands run in Continuous mode so the background loop picks them up
+            // (Reactive only fires on incoming messages, so they would be inert).
             // Default to 3600s (1 hour) to avoid wasting credits — see issue #848.
-            schedule: if def.agent.max_iterations.is_some() {
+            schedule: if !def.watches.is_empty() {
+                ScheduleMode::default()
+            } else if def.agent.max_iterations.is_some() {
                 ScheduleMode::Continuous {
                     check_interval_secs: 3600,
                 }
@@ -4919,6 +4926,31 @@ impl OpenFangKernel {
                             warn!("Metering cleanup failed: {e}");
                         }
                         _ => {}
+                    }
+                }
+            });
+        }
+
+        // Agent records retention: delete rows older than AGENT_RECORDS_RETENTION_DAYS
+        // at startup (first immediate tick) and then every 24 hours.
+        {
+            let kernel = Arc::clone(self);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+                loop {
+                    interval.tick().await;
+                    if kernel.supervisor.is_shutting_down() {
+                        break;
+                    }
+                    let cutoff =
+                        chrono::Utc::now() - chrono::Duration::days(AGENT_RECORDS_RETENTION_DAYS);
+                    match kernel.memory.prune_records(cutoff) {
+                        Ok(deleted) => {
+                            debug!(deleted, "Agent records retention: pruned old records");
+                        }
+                        Err(e) => {
+                            warn!("Agent records retention failed: {e}");
+                        }
                     }
                 }
             });
@@ -7099,8 +7131,30 @@ impl OpenFangKernel {
                     ProbeDecision::Wake { items } => {
                         let rendered = crate::probe::render_message(message, &items);
                         let wake = crate::probe::wake_message(job_name, &rendered);
-                        self.run_cron_agent_turn(job, &wake, *timeout_secs, *fresh_session)
-                            .await
+                        // The in-flight guard is held across the turn, so a
+                        // retry never runs alongside it.
+                        let outcome = self
+                            .run_cron_agent_turn(job, &wake, *timeout_secs, *fresh_session)
+                            .await;
+                        if outcome.is_ok() {
+                            // Mark the items seen only once the agent has
+                            // handled them.
+                            let ids: Vec<String> = items
+                                .iter()
+                                .filter_map(crate::probe::item_id)
+                                .map(str::to_string)
+                                .collect();
+                            self.cron_scheduler.record_probe_items(job_id, &ids, true);
+                            if let Err(e) = self.cron_scheduler.persist() {
+                                warn!("Failed to persist cron jobs: {e}");
+                            }
+                        } else {
+                            // The turn recorded the failure (5-strikes rule).
+                            // Leave the items unseen and drop the ETag, so the
+                            // next run fetches them again and wakes again.
+                            self.probe_etags.remove(&job_id);
+                        }
+                        outcome
                     }
                 }
             }
@@ -7350,9 +7404,10 @@ impl OpenFangKernel {
             .is_some_and(|inst| inst.status == openfang_hands::HandStatus::Paused)
     }
 
-    /// Run a probe job's source once, update its seen ids, and decide whether
-    /// to wake the agent. Records failures (5-strikes rule) and no-op
-    /// successes; a `Wake` is recorded by the agent turn that follows.
+    /// Run a probe job's source once and decide whether to wake the agent.
+    /// Records failures (5-strikes rule), seeds and no-op successes. A `Wake`
+    /// leaves the seen ids untouched: `cron_run_job` marks its items seen
+    /// only after the agent turn succeeds, so a failed turn is retried.
     pub(crate) async fn cron_probe_step(
         &self,
         job: &openfang_types::scheduler::CronJob,
@@ -7397,22 +7452,14 @@ impl OpenFangKernel {
             ProbeDecision::Seed { ids } => {
                 self.cron_scheduler.record_probe_items(job_id, ids, true);
                 self.cron_scheduler.record_probe_noop(job_id);
+                if let Err(e) = self.cron_scheduler.persist() {
+                    warn!("Failed to persist cron jobs: {e}");
+                }
             }
             ProbeDecision::Noop => {
                 self.cron_scheduler.record_probe_noop(job_id);
-                return Ok(decision);
             }
-            ProbeDecision::Wake { items } => {
-                let ids: Vec<String> = items
-                    .iter()
-                    .filter_map(crate::probe::item_id)
-                    .map(str::to_string)
-                    .collect();
-                self.cron_scheduler.record_probe_items(job_id, &ids, true);
-            }
-        }
-        if let Err(e) = self.cron_scheduler.persist() {
-            warn!("Failed to persist cron jobs: {e}");
+            ProbeDecision::Wake { .. } => {}
         }
         Ok(decision)
     }
@@ -8257,6 +8304,35 @@ impl KernelHandle for OpenFangKernel {
         job_json: serde_json::Value,
     ) -> Result<String, String> {
         self.create_cron_job_from_json(agent_id, job_json, CronCreator::Agent)
+    }
+
+    fn record_append(
+        &self,
+        agent_id: &str,
+        stream: &str,
+        subject: &str,
+        kind: &str,
+        data: &serde_json::Value,
+    ) -> Result<i64, String> {
+        let aid: AgentId = agent_id
+            .parse()
+            .map_err(|e| format!("Invalid agent ID: {e}"))?;
+        self.memory
+            .append_record(aid, stream, subject, kind, data)
+            .map_err(|e| format!("Record append failed: {e}"))
+    }
+
+    fn record_query(
+        &self,
+        agent_id: &str,
+        query: &openfang_memory::records::RecordQuery,
+    ) -> Result<Vec<openfang_memory::records::Record>, String> {
+        let aid: AgentId = agent_id
+            .parse()
+            .map_err(|e| format!("Invalid agent ID: {e}"))?;
+        self.memory
+            .query_records(aid, query)
+            .map_err(|e| format!("Record query failed: {e}"))
     }
 
     async fn slack_search(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -9970,6 +10046,41 @@ argv = ["gh", "api", "repos/{{repo}}/notifications", "{{unknown}}"]
     }
 
     #[test]
+    fn test_hand_watch_makes_hand_reactive() {
+        let with_max_iterations = WATCH_HAND_TOML.replace(
+            "system_prompt = \"You are a test agent.\"",
+            "system_prompt = \"You are a test agent.\"\nmax_iterations = 10",
+        );
+        let without_watches = with_max_iterations
+            .split("\n[[watches]]")
+            .next()
+            .unwrap()
+            .to_string();
+        let cases = [
+            (with_max_iterations, ScheduleMode::Reactive),
+            (
+                without_watches,
+                ScheduleMode::Continuous {
+                    check_interval_secs: 3600,
+                },
+            ),
+        ];
+
+        for (toml, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let kernel = boot_watch_hand_kernel_with(&tmp, &toml);
+            let instance = kernel
+                .activate_hand("watch-hand", HashMap::new(), None)
+                .expect("hand should activate");
+            let agent_id = instance.agent_id.expect("hand agent id");
+            let entry = kernel.registry.get(agent_id).expect("hand agent entry");
+            assert!(entry.manifest.autonomous.is_some());
+            assert_eq!(entry.manifest.schedule, expected);
+            kernel.shutdown();
+        }
+    }
+
+    #[test]
     fn test_hand_watch_removed_on_deactivation() {
         let tmp = tempfile::tempdir().unwrap();
         let kernel = boot_watch_hand_kernel(&tmp);
@@ -11120,7 +11231,8 @@ system_prompt = "You are a test agent."
     }
 
     // First run seeds without waking, the same output again is a no-op, and
-    // a new id leads to a wake with only the new item.
+    // a new id leads to a wake with only the new item. A failed wake turn
+    // leaves the item unseen, so the next run wakes for it again.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_probe_seeds_then_noops_then_wakes() {
@@ -11157,14 +11269,43 @@ system_prompt = "You are a test agent."
             &[],
         )
         .action;
-        assert_eq!(
-            kernel.cron_probe_step(&changed).await.unwrap(),
-            ProbeDecision::Wake {
-                items: vec![serde_json::json!({"id":"c","n":1})]
-            }
-        );
+        let wake_c = ProbeDecision::Wake {
+            items: vec![serde_json::json!({"id":"c","n":1})],
+        };
+        assert_eq!(kernel.cron_probe_step(&changed).await.unwrap(), wake_c);
+        // Deciding to wake does not mark the item seen.
         let (seen, _) = kernel.cron_scheduler.probe_state(job_id).unwrap();
-        assert_eq!(seen, vec!["a", "b", "c"]);
+        assert_eq!(seen, vec!["a", "b"]);
+
+        // A wake whose agent turn fails (no LLM key in tests, and a zero
+        // timeout fails the turn even with one) leaves the seen ids unchanged and counts as a failure.
+        if let openfang_types::scheduler::CronAction::Probe { timeout_secs, .. } =
+            &mut changed.action
+        {
+            *timeout_secs = Some(0);
+        }
+        let errors_before = kernel
+            .cron_scheduler
+            .get_meta(job_id)
+            .unwrap()
+            .consecutive_errors;
+        kernel
+            .cron_run_job(&changed)
+            .await
+            .expect_err("wake turn fails");
+        let (seen, _) = kernel.cron_scheduler.probe_state(job_id).unwrap();
+        assert_eq!(seen, vec!["a", "b"]);
+        assert_eq!(
+            kernel
+                .cron_scheduler
+                .get_meta(job_id)
+                .unwrap()
+                .consecutive_errors,
+            errors_before + 1
+        );
+
+        // The same items wake the agent again on the next run.
+        assert_eq!(kernel.cron_probe_step(&changed).await.unwrap(), wake_c);
 
         kernel.shutdown();
     }
@@ -11368,8 +11509,11 @@ system_prompt = "You are a test agent."
             async move { kernel.cron_run_job(&job).await }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while kernel.cron_scheduler.probe_state(job_id) != Some((vec!["a".to_string()], true)) {
-            assert!(std::time::Instant::now() < deadline, "first run never woke");
+        while !kernel.probes_in_flight.contains(&job_id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first run never started"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // Let the first run reach the agent-turn step.
@@ -11387,9 +11531,10 @@ system_prompt = "You are a test agent."
         }
         let meta = kernel.cron_scheduler.get_meta(job_id).unwrap();
         assert!(meta.last_status.is_none(), "skipped runs record nothing");
+        // Items are marked seen only after the wake turn succeeds.
         assert_eq!(
             kernel.cron_scheduler.probe_state(job_id),
-            Some((vec!["a".to_string()], true))
+            Some((Vec::new(), true))
         );
 
         first.abort();

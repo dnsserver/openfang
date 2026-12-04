@@ -6,6 +6,7 @@
 use crate::consolidation::ConsolidationEngine;
 use crate::knowledge::KnowledgeStore;
 use crate::migration::run_migrations;
+use crate::records::{Record, RecordQuery, RecordStore};
 use crate::semantic::SemanticStore;
 use crate::session::{Session, SessionStore};
 use crate::structured::StructuredStore;
@@ -35,6 +36,7 @@ pub struct MemorySubstrate {
     sessions: SessionStore,
     consolidation: ConsolidationEngine,
     usage: UsageStore,
+    records: RecordStore,
 }
 
 impl MemorySubstrate {
@@ -63,6 +65,7 @@ impl MemorySubstrate {
             knowledge: KnowledgeStore::new(Arc::clone(&shared)),
             sessions: SessionStore::new(Arc::clone(&shared)),
             usage: UsageStore::new(Arc::clone(&shared)),
+            records: RecordStore::new(Arc::clone(&shared)),
             consolidation: ConsolidationEngine::new(shared, decay_rate),
         })
     }
@@ -117,6 +120,7 @@ impl MemorySubstrate {
             knowledge: KnowledgeStore::new(Arc::clone(&shared)),
             sessions: SessionStore::new(Arc::clone(&shared)),
             usage: UsageStore::new(Arc::clone(&shared)),
+            records: RecordStore::new(Arc::clone(&shared)),
             consolidation: ConsolidationEngine::new(shared, decay_rate),
         })
     }
@@ -379,6 +383,40 @@ impl MemorySubstrate {
         )
         .map_err(|e| OpenFangError::Memory(e.to_string()))?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Agent records (append-only event log)
+    // -----------------------------------------------------------------
+
+    /// Append a record for `agent_id` and return its id.
+    pub fn append_record(
+        &self,
+        agent_id: AgentId,
+        stream: &str,
+        subject: &str,
+        kind: &str,
+        data: &serde_json::Value,
+    ) -> OpenFangResult<i64> {
+        self.records.append(agent_id, stream, subject, kind, data)
+    }
+
+    /// Query `agent_id`'s records. Results are always in chronological order;
+    /// `query.order` only selects the oldest or newest `query.limit` rows.
+    pub fn query_records(
+        &self,
+        agent_id: AgentId,
+        query: &RecordQuery,
+    ) -> OpenFangResult<Vec<Record>> {
+        self.records.query(agent_id, query)
+    }
+
+    /// Delete records of all agents created before `older_than`; returns the count.
+    pub fn prune_records(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> OpenFangResult<usize> {
+        self.records.prune(older_than)
     }
 
     // -----------------------------------------------------------------
